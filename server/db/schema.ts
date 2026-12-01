@@ -655,8 +655,9 @@ export const components = pgTable(
 )
 
 /** A component's earlier states, one row per revision: inserted once, never updated, and
- *  pruned to the newest `MAX_COMPONENT_HISTORY` per component. Mirrored in memory as
- *  `ComponentDef.history`, because merging a stale save needs them synchronously. */
+ *  pruned to the newest `MAX_COMPONENT_HISTORY` per component. Read into memory per canvas as
+ *  `ComponentDef.history` when a write or a history read first needs them (`store.loadRevisions`),
+ *  because merging a stale save needs them synchronously. */
 export const componentRevisions = pgTable(
   'component_revisions',
   {

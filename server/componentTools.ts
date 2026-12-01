@@ -212,7 +212,9 @@ export const COMPONENT_TOOLS: ComponentTool[] = [
       'Read one component in full: its template (each element keyed with data-doop-part, the keys overrides use), its CSS, props, slots, where it is used, earlier revisions and where it lives in code. Read this before update_component.',
     readOnly: true,
     shape: { component: COMPONENT_REF },
-    run({ component }, { canvas }) {
+    async run({ component }, { canvas }) {
+      /* its earlier revisions are listed with it */
+      await store.loadRevisions(canvas.id)
       const def = findComponent(canvas.id, String(component))
       if (!def) throw new ComponentError(`no component “${String(component)}” on this canvas`)
       return { data: componentDetail(canvas, def) }

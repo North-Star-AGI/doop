@@ -17,6 +17,7 @@ vi.mock('../server/db/persist.ts', () => ({
   saveComponent: () => {},
   saveCanvasCopy: async () => {},
   frameWritePending: () => false,
+  componentWritePending: () => false,
   saveFrameVersion: (version: { html: string }) => void versions.push(version),
 }))
 vi.mock('../server/fonts.ts', () => ({ fontsForCanvas: () => [] }))

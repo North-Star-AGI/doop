@@ -294,6 +294,8 @@ interface RowQueue {
 }
 
 const componentWrites = new Map<string, RowQueue>()
+/** components whose last write was given up: memory holds what their rows lack, until a later write lands */
+const componentsUnfiled = new Set<string>()
 
 /** How long to wait before each retry of a failed component or row write. */
 const WRITE_RETRIES_MS = [500, 5_000, 30_000]
@@ -342,6 +344,7 @@ async function writeWithRetries(key: string, write: () => Promise<unknown>, queu
   for (let attempt = 0; ; attempt++) {
     try {
       await write()
+      componentsUnfiled.delete(key)
       return
     } catch (error) {
       const wait = WRITE_RETRIES_MS[attempt]
@@ -350,6 +353,7 @@ async function writeWithRetries(key: string, write: () => Promise<unknown>, queu
       if (queue.next) return
       if (wait === undefined) {
         console.error(`[db] component write failed for good: ${key.replace('\0', '/')}`, error)
+        componentsUnfiled.add(key)
         return
       }
       console.error(`[db] component write failed, retrying in ${wait}ms: ${key.replace('\0', '/')}`, error)
@@ -357,6 +361,15 @@ async function writeWithRetries(key: string, write: () => Promise<unknown>, queu
       if (queue.next) return
     }
   }
+}
+
+/** Is a component write of this canvas queued, in flight, or given up with no later one landed?
+ *  Then memory holds revisions the table does not have. */
+export function componentWritePending(canvasId: string): boolean {
+  const prefix = `${canvasId}\0`
+  for (const key of componentWrites.keys()) if (key.startsWith(prefix)) return true
+  for (const key of componentsUnfiled) if (key.startsWith(prefix)) return true
+  return false
 }
 
 /** Every queued component write, settled: what a canvas delete waits for (so a queued save
@@ -454,8 +467,15 @@ function pendingRowWrites(canvasId: string, table?: PgTable): Promise<unknown> {
  * save sends the small `components` row and only the revisions not yet filed, where the
  * row used to carry all twenty and was rewritten whole on every change (2026-11: 1 GB of
  * table for 135 MB of content). `revisionsFiled` is the newest revision of each component
- * known to be a row (what boot loaded, then every write that landed); the inserts are
- * ON CONFLICT DO NOTHING besides, so a revision is never written over.
+ * known to be a row (what was read when its canvas's revisions were loaded, then every write
+ * that landed); the inserts are ON CONFLICT DO NOTHING besides, so a revision is never
+ * written over.
+ *
+ * Revisions are read per canvas when something needs them (`readComponentRevisions`, through
+ * `store.loadRevisions`), not at boot. Until a canvas's are read, memory's history of its
+ * components holds only what was added since, and the store says so (`historyWhole` false): a
+ * save then files what it carries and nothing else. It neither prunes the older rows nor drops
+ * them for a definition made again under its id, both of which judge by a whole history.
  */
 const revisionsFiled = new Map<string, number>()
 
@@ -485,26 +505,70 @@ function noteRevisionsFiled(canvasId: string, id: string, history: readonly Comp
   else revisionsFiled.delete(componentKey(canvasId, id))
 }
 
+function forgetRevisionsFiled(canvasId: string) {
+  const prefix = componentKey(canvasId, '')
+  for (const key of revisionsFiled.keys()) if (key.startsWith(prefix)) revisionsFiled.delete(key)
+}
+
+/** A canvas's component revisions as the table keeps them: component id -> its revisions,
+ *  oldest first, the newest `MAX_COMPONENT_HISTORY` of each. */
+export async function readComponentRevisions(canvasId: string): Promise<Map<string, ComponentSnapshot[]>> {
+  const rows = await db
+    .select()
+    .from(t.componentRevisions)
+    .where(eq(t.componentRevisions.canvasId, canvasId))
+    .orderBy(t.componentRevisions.rev)
+  const histories = new Map<string, ComponentSnapshot[]>()
+  for (const { canvasId: _canvasId, componentId, renderRev, ...kept } of rows) {
+    const entry: ComponentSnapshot = renderRev == null ? kept : { ...kept, renderRev }
+    const history = histories.get(componentId)
+    if (history) history.push(entry)
+    else histories.set(componentId, [entry])
+  }
+  forgetRevisionsFiled(canvasId)
+  for (const [id, history] of histories) {
+    const kept = history.slice(-MAX_COMPONENT_HISTORY)
+    histories.set(id, kept)
+    noteRevisionsFiled(canvasId, id, kept)
+  }
+  return histories
+}
+
 const ofComponent = (canvasId: string, id: string) =>
   and(eq(t.componentRevisions.canvasId, canvasId), eq(t.componentRevisions.componentId, id))
 
-export function saveComponent(canvasId: string, def: ComponentDef) {
+/** `historyWhole`: the definition's history holds every revision the table keeps (its canvas's
+ *  revisions were read, or it has none); false files what it carries and leaves the rest. */
+export function saveComponent(canvasId: string, def: ComponentDef, historyWhole: boolean) {
   const row = componentRow(canvasId, def)
   const { canvasId: _canvasId, id: _id, createdAt: _createdAt, ...set } = row
   const { history } = def
   const key = componentKey(canvasId, def.id)
   /* inside the row's queue, so revisions are filed in the order their saves were made */
   queueComponentWrite(canvasId, def.id, async () => {
-    const filed = revisionsFiled.get(key)
-    /* at or behind a revision already filed: this is not the definition those rows were
-       kept for (one made again under its id), so they go rather than answer for it */
-    const restarted = filed !== undefined && def.rev <= filed
-    const added = restarted || filed === undefined ? history : history.filter((entry) => entry.rev > filed)
     const upsert = (on: Pick<typeof db, 'insert'>) =>
       on
         .insert(t.components)
         .values(row)
         .onConflictDoUpdate({ target: [t.components.canvasId, t.components.id], set })
+    if (!historyWhole) {
+      /* the canvas's revisions are not in memory: what this history added is filed, the rest left as it is */
+      await db.transaction(async (tx) => {
+        await upsert(tx)
+        if (history.length)
+          await tx
+            .insert(t.componentRevisions)
+            .values(revisionRows(canvasId, def.id, history))
+            .onConflictDoNothing()
+      })
+      storedDefs.add(def)
+      return
+    }
+    const filed = revisionsFiled.get(key)
+    /* at or behind a revision already filed: this is not the definition those rows were
+       kept for (one made again under its id), so they go rather than answer for it */
+    const restarted = filed !== undefined && def.rev <= filed
+    const added = restarted || filed === undefined ? history : history.filter((entry) => entry.rev > filed)
     if (!added.length && !restarted) {
       await upsert(db)
       storedDefs.add(def)
@@ -1171,8 +1235,7 @@ export function deleteCanvas(canvasId: string) {
     await pendingComponentWrites(canvasId)
     await db.delete(t.components).where(eq(t.components.canvasId, canvasId))
     await db.delete(t.componentRevisions).where(eq(t.componentRevisions.canvasId, canvasId))
-    const prefix = componentKey(canvasId, '')
-    for (const key of revisionsFiled.keys()) if (key.startsWith(prefix)) revisionsFiled.delete(key)
+    forgetRevisionsFiled(canvasId)
   })
   purge(t.storybookSources, () => db.delete(t.storybookSources).where(eq(t.storybookSources.canvasId, canvasId)))
   purge(t.libraryComponents, () => db.delete(t.libraryComponents).where(eq(t.libraryComponents.canvasId, canvasId)))
@@ -1512,7 +1575,6 @@ export async function hydrate(): Promise<Hydrated> {
     activityRows,
     guidelineRows,
     componentRows,
-    revisionRowsStored,
     tokenRows,
     referenceRows,
     decisionRows,
@@ -1529,7 +1591,6 @@ export async function hydrate(): Promise<Hydrated> {
     db.select().from(t.activity).orderBy(desc(t.activity.at)),
     db.select().from(t.guidelines).orderBy(t.guidelines.name),
     db.select(componentColumns).from(t.components).orderBy(t.components.name),
-    db.select().from(t.componentRevisions).orderBy(t.componentRevisions.rev),
     db.select().from(t.designTokens).orderBy(t.designTokens.order, t.designTokens.name),
     db.select().from(t.memoryReferences).orderBy(desc(t.memoryReferences.pinnedAt)),
     db.select().from(t.decisions).orderBy(desc(t.decisions.at)),
@@ -1588,26 +1649,16 @@ export async function hydrate(): Promise<Hydrated> {
       pinnedAt: r.pinnedAt,
     })
   }
-  /* oldest first, as bumpRevision keeps them */
-  const histories = new Map<string, ComponentSnapshot[]>()
-  for (const { canvasId, componentId, renderRev, ...kept } of revisionRowsStored) {
-    const entry: ComponentSnapshot = renderRev == null ? kept : { ...kept, renderRev }
-    const key = componentKey(canvasId, componentId)
-    const history = histories.get(key)
-    if (history) history.push(entry)
-    else histories.set(key, [entry])
-  }
+  /* earlier revisions are read per canvas when something needs them (store.loadRevisions) */
   revisionsFiled.clear()
   for (const row of componentRows) {
     const c = byId.get(row.canvasId)
     if (!c) continue
     const { canvasId: _canvasId, code, source, status, deletedAt, deletedBy, renderRev, ...def } = row
-    const history = (histories.get(componentKey(row.canvasId, row.id)) ?? []).slice(-MAX_COMPONENT_HISTORY)
-    noteRevisionsFiled(row.canvasId, row.id, history)
     const read: ComponentDef = {
       ...def,
       ...(renderRev != null && renderRev < def.rev ? { renderRev } : {}),
-      history,
+      history: [],
       ...(code ? { code } : {}),
       ...(source ? { source } : {}),
       ...(status === 'deleted' ? { status, deletedAt: deletedAt ?? def.updatedAt, deletedBy: deletedBy ?? '' } : {}),

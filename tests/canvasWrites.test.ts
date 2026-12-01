@@ -14,6 +14,7 @@ vi.mock('../server/db/persist.ts', () => ({
   saveFrameVersion: () => {},
   deleteFrame: () => {},
   frameWritePending: () => false,
+  componentWritePending: () => false,
   getFrameVersion: async () => undefined,
   saveToken: () => {},
   deleteToken: () => {},

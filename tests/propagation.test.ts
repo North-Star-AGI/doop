@@ -10,6 +10,7 @@ vi.mock('../server/db/persist.ts', () => ({
   saveComponent: () => {},
   deleteComponent: () => {},
   frameWritePending: () => false,
+  componentWritePending: () => false,
 }))
 
 /* what a write landing while a frame is being prepared looks like: the hook runs inside the prepare */

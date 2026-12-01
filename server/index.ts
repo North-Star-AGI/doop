@@ -2917,9 +2917,11 @@ const workBudgetRefusal: express.ErrorRequestHandler = (error, _req, res, next) 
   res.status(422).json({ error: error.message, code: 'work_budget_exceeded' })
 }
 
-app.get('/api/canvases/:id/components', (req, res) => {
+app.get('/api/canvases/:id/components', async (req, res) => {
   const canvas = requireCanvas(req, res, req.params.id, 'view')
   if (!canvas) return
+  /* each one's earlier revisions are listed with it */
+  await store.loadRevisions(canvas.id)
   /* the components in use; the soft-deleted ride along in the canvas itself (canvas.components) */
   res.json(activeComponents(canvas.components).map((def) => componentDetail(canvas, def)))
 })
@@ -3223,9 +3225,10 @@ app.post(
 
 /* the revisions a component can be put back to, oldest first: what `init` and the
    `component` messages leave out, read when something shows them */
-app.get('/api/canvases/:id/components/:componentId/revisions', (req, res) => {
+app.get('/api/canvases/:id/components/:componentId/revisions', async (req, res) => {
   const canvas = requireCanvas(req, res, req.params.id, 'view')
   if (!canvas) return
+  await store.loadRevisions(canvas.id)
   const def = canvas.components?.find((candidate) => candidate.id === req.params.componentId)
   if (!def) return res.status(404).json({ error: 'component not found' })
   res.json({ rev: def.rev, revisions: def.history })
@@ -3385,6 +3388,8 @@ app.get('/api/frames/:id/versions/:versionId', async (req, res) => {
   if (!frame) return
   const version = await persist.getFrameVersion(req.params.id, req.params.versionId)
   if (!version) return res.status(404).json({ error: 'version not found' })
+  /* an older version can hold instances made from an earlier revision of their component */
+  await store.loadRevisions(frame.canvasId)
   /* a preview is shown as a document of its own: the canvas's styles as they are now
      (a version keeps the frame's source, not what the canvas supplied then) */
   /* stored as a frame's row is, its instances as references: rendered from the components
