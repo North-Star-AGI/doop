@@ -51,7 +51,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import express from 'express'
 import { emptyBodyByDefault, routeErrorAnswer } from './http.ts'
-import { eq, inArray } from 'drizzle-orm'
+import { eq, inArray, sql } from 'drizzle-orm'
 import { toNodeHandler, fromNodeHeaders } from 'better-auth/node'
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from '@better-auth/oauth-provider'
 import { WebSocketServer, WebSocket } from 'ws'
@@ -790,6 +790,13 @@ if (env.DOOP_TEST_HOOKS) {
   if (!env.isProduction)
     app.get('/test/mail', (req, res) => {
       res.json(mailSentTo(String(req.query.to ?? '')))
+    })
+  /* one SQL statement on the server's own database, answered with its rows: a test stands in for
+     someone changing the database by hand (an embedded PGlite has one writer, the server) */
+  if (!env.isProduction)
+    app.post('/test/sql', express.json(), async (req, res) => {
+      const result = await db.execute(sql.raw(String(req.body?.sql ?? '')))
+      res.json({ rows: result.rows })
     })
 }
 

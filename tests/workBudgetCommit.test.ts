@@ -22,6 +22,7 @@ const db = vi.hoisted(() => ({
 }))
 
 vi.mock('../server/db/persist.ts', () => ({
+  saveCanvasAccess: () => {},
   saveCanvas: (c: Canvas) => void db.pages.set(c.id, JSON.stringify(c.pages ?? null)),
   refreshAssetRefs: () => {},
   saveFrame: (f: Frame) =>

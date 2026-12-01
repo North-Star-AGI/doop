@@ -6,6 +6,7 @@ const writes = vi.hoisted(() => [] as string[])
 
 vi.mock('../server/db/persist.ts', () => ({
   saveCanvas: (c: Canvas) => void writes.push(`canvas:${c.id}`),
+  saveCanvasAccess: (c: Canvas, columns: string[]) => void writes.push(`access:${c.id}:${columns.join(',')}`),
   deleteCanvas: (id: string) => void writes.push(`delete-canvas:${id}`),
   refreshAssetRefs: () => {},
   saveFrame: (f: Frame, now?: boolean) => void writes.push(`frame:${f.id}${now ? ':now' : ''}`),
@@ -48,6 +49,12 @@ const refuse = (work: () => void) =>
   ).toThrow('refused')
 
 describe('a store write inside a transaction', () => {
+  it('writes only the access columns its committed changes made, never one an undone change made', () => {
+    refuse(() => store.setLinkAccess(canvas.id, 'edit'))
+    transaction(() => store.setWorkspace(canvas.id, 'ws-1'))
+    expect(writes).toEqual([`access:${canvas.id}:workspaceId`])
+  })
+
   it('changes memory at once and reaches the database only at the commit', () => {
     transaction(() => {
       store.updateFrame(frame.id, { html: '<p>two</p>' }, 'Ada')

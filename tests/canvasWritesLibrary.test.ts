@@ -5,6 +5,7 @@ import type { Actor, ServerMessage } from '../shared/types'
 vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveActivity: () => {},
+  saveCanvasAccess: () => {},
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},

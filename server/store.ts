@@ -177,6 +177,29 @@ class Store {
     }, `canvas:${c.id}`)
   }
 
+  /** Its owner, share link or workspace changed: the columns this operation changed are
+   *  written on their own (persist.saveCanvasAccess), since a content save never writes them, and
+   *  only those, so a column changed in the database meanwhile is not put back. */
+  private saveAccessLater(c: Canvas, columns: readonly persist.AccessColumn[]) {
+    const changed = this.accessChanges.get(c.id) ?? new Set<persist.AccessColumn>()
+    const added = columns.filter((column) => !changed.has(column))
+    for (const column of added) changed.add(column)
+    this.accessChanges.set(c.id, changed)
+    /* a change undone is not written: only what the operation still changed when it commits */
+    recordUndo(() => {
+      for (const column of added) changed.delete(column)
+      if (!changed.size && this.accessChanges.get(c.id) === changed) this.accessChanges.delete(c.id)
+    })
+    afterCommit(() => {
+      const written = this.accessChanges.get(c.id)
+      this.accessChanges.delete(c.id)
+      if (written && this.canvases.get(c.id) === c) persist.saveCanvasAccess(c, [...written])
+    }, `canvas-access:${c.id}`)
+  }
+
+  /** each canvas's access columns its open operation changed, until it commits */
+  private accessChanges = new Map<string, Set<persist.AccessColumn>>()
+
   /** A design edit landed: the canvas is as recent as it. */
   private touchCanvas(c: Canvas, at: number) {
     const before = c.updatedAt
@@ -1076,7 +1099,7 @@ class Store {
     requireBoundary('store.claimCanvas')
     this.remember(c, ['ownerId'])
     c.ownerId = userId
-    this.saveCanvasLater(c)
+    this.saveAccessLater(c, ['ownerId'])
     return c
   }
 
@@ -1090,7 +1113,7 @@ class Store {
     this.remember(c, ['linkAccess'])
     if (mode === 'none') delete c.linkAccess
     else c.linkAccess = mode
-    this.saveCanvasLater(c)
+    this.saveAccessLater(c, ['linkAccess'])
     return c
   }
 
@@ -1106,7 +1129,7 @@ class Store {
     this.remember(c, ['workspaceId'])
     if (workspaceId) c.workspaceId = workspaceId
     else delete c.workspaceId
-    this.saveCanvasLater(c)
+    this.saveAccessLater(c, ['workspaceId'])
     return c
   }
 
@@ -1133,6 +1156,7 @@ class Store {
     delete c.description
     delete c.category
     this.saveCanvasLater(c)
+    this.saveAccessLater(c, ['linkAccess'])
     return true
   }
 
@@ -1151,7 +1175,7 @@ class Store {
         requireBoundary('store.detachWorkspace')
         this.remember(c, ['workspaceId'])
         delete c.workspaceId
-        this.saveCanvasLater(c)
+        this.saveAccessLater(c, ['workspaceId'])
         moved.push(c.id)
       }
     }

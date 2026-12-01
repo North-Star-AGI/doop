@@ -122,30 +122,57 @@ function atRest(canvasId: string, html: string, defs = componentsOf?.(canvasId),
   }
 }
 
-/** every mutable canvas column, so insert and upsert can't drift apart */
+/** every mutable canvas column but the access ones, so insert and upsert can't drift apart */
 function canvasColumns(c: Canvas) {
   return {
     name: c.name,
     pages: c.pages ?? null,
     guides: c.guides?.length ? c.guides : null,
     tokenThemes: c.tokenThemes?.length ? c.tokenThemes : null,
-    ownerId: c.ownerId ?? null,
-    linkAccess: storedLinkAccess(c.linkAccess) ?? null,
     publishedAt: c.publishedAt ?? null,
     description: c.description ?? null,
     category: c.category ?? null,
     copyCount: c.copyCount ?? 0,
-    workspaceId: c.workspaceId ?? null,
     updatedAt: c.updatedAt,
   }
 }
 
+/** Who may open the canvas: written only when one of them changes (`saveCanvasAccess`), never
+ *  by a content save, so a change made in the database is not put back by the next edit. */
+function accessColumns(c: Canvas) {
+  return {
+    ownerId: c.ownerId ?? null,
+    linkAccess: storedLinkAccess(c.linkAccess) ?? null,
+    workspaceId: c.workspaceId ?? null,
+  }
+}
+
+/** A canvas's row as it is first made: every column. */
+function insertColumns(c: Canvas) {
+  return { id: c.id, ...canvasColumns(c), ...accessColumns(c), createdAt: c.createdAt }
+}
+
+/** The canvas's content columns; its row is made with every column the first time. */
 export function saveCanvas(c: Canvas) {
   /* the row as committed now: a later operation may change the canvas and be undone before a
      queued or retried write runs */
-  const row = { id: c.id, ...canvasColumns(c), createdAt: c.createdAt }
+  const row = insertColumns(c)
   const set = canvasColumns(c)
   queueRowWrite(t.canvases, c.id, c.id, () =>
+    db.insert(t.canvases).values(row).onConflictDoUpdate({ target: t.canvases.id, set }),
+  )
+}
+
+export type AccessColumn = keyof ReturnType<typeof accessColumns>
+
+/** The access columns of the canvas that an operation changed (its owner, share link or
+ *  workspace), and no other: a column changed in the database meanwhile stays as it is there. In the
+ *  row's own order for them, apart from the content saves. */
+export function saveCanvasAccess(c: Canvas, columns: readonly AccessColumn[]) {
+  const row = insertColumns(c)
+  const all = accessColumns(c)
+  const set = Object.fromEntries(columns.map((column) => [column, all[column]]))
+  queueRowWrite(t.canvases, `${c.id}\0access`, c.id, () =>
     db.insert(t.canvases).values(row).onConflictDoUpdate({ target: t.canvases.id, set }),
   )
 }
@@ -161,7 +188,7 @@ async function writeCanvasCopy(c: Canvas): Promise<void> {
      canvas compact in one turn is the whole-canvas work this server never does at once
      (2026-11-11). Each goes compact on its own first write; a read takes either form */
   await db.transaction(async (tx) => {
-    await tx.insert(t.canvases).values({ id: c.id, ...canvasColumns(c), createdAt: c.createdAt })
+    await tx.insert(t.canvases).values(insertColumns(c))
 
     if (c.frames.length) {
       await tx.insert(t.frames).values(
