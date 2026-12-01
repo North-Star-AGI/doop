@@ -738,9 +738,10 @@ app.use((_req, res, next) => {
 
 app.get('/healthz', (_req, res) => res.json({ ok: true }))
 
-/* how many canvases have their frame HTML in memory (store.load / evictIdle) */
+/* how many canvases have their frame HTML in memory (store.load / evictIdle), and the database
+   writes that failed since boot, by table (persist.writeFailureCounts) */
 app.get('/healthz/store', (_req, res) => {
-  res.json(store.stats())
+  res.json({ ...store.stats(), writeFailures: persist.writeFailureCounts() })
 })
 
 /* every request is one operation: the component engine's work budget is counted against

@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { nanoid } from 'nanoid'
-import { and, desc, eq, getTableColumns, inArray, lt, sql } from 'drizzle-orm'
+import { and, desc, eq, getTableColumns, getTableName, inArray, lt, sql } from 'drizzle-orm'
+import type { PgTable } from 'drizzle-orm/pg-core'
 import { db } from './index.ts'
 import * as t from './schema.ts'
 import { extractAssetIds } from '../assets.ts'
@@ -140,11 +141,12 @@ function canvasColumns(c: Canvas) {
 }
 
 export function saveCanvas(c: Canvas) {
-  swallow(
-    db
-      .insert(t.canvases)
-      .values({ id: c.id, ...canvasColumns(c), createdAt: c.createdAt })
-      .onConflictDoUpdate({ target: t.canvases.id, set: canvasColumns(c) }),
+  /* the row as committed now: a later operation may change the canvas and be undone before a
+     queued or retried write runs */
+  const row = { id: c.id, ...canvasColumns(c), createdAt: c.createdAt }
+  const set = canvasColumns(c)
+  queueRowWrite(t.canvases, c.id, c.id, () =>
+    db.insert(t.canvases).values(row).onConflictDoUpdate({ target: t.canvases.id, set }),
   )
 }
 
@@ -242,11 +244,13 @@ async function writeCanvasCopy(c: Canvas): Promise<void> {
 }
 
 export function saveMember(canvasId: string, userId: string, addedBy: string, addedAt: number) {
-  swallow(db.insert(t.canvasMembers).values({ canvasId, userId, addedBy, addedAt }).onConflictDoNothing())
+  queueRowWrite(t.canvasMembers, `${canvasId}\0${userId}`, canvasId, () =>
+    db.insert(t.canvasMembers).values({ canvasId, userId, addedBy, addedAt }).onConflictDoNothing(),
+  )
 }
 
 export function deleteMember(canvasId: string, userId: string) {
-  swallow(
+  queueRowWrite(t.canvasMembers, `${canvasId}\0${userId}`, canvasId, () =>
     db.delete(t.canvasMembers).where(and(eq(t.canvasMembers.canvasId, canvasId), eq(t.canvasMembers.userId, userId))),
   )
 }
@@ -291,8 +295,8 @@ interface RowQueue {
 
 const componentWrites = new Map<string, RowQueue>()
 
-/** How long to wait before each retry of a failed component write. */
-const COMPONENT_WRITE_RETRIES_MS = [500, 5_000, 30_000]
+/** How long to wait before each retry of a failed component or row write. */
+const WRITE_RETRIES_MS = [500, 5_000, 30_000]
 
 /* a retry waiting out its delay: shutdown cuts the wait short, so the write gets its last try */
 const retryWaits = new Set<() => void>()
@@ -340,9 +344,10 @@ async function writeWithRetries(key: string, write: () => Promise<unknown>, queu
       await write()
       return
     } catch (error) {
-      /* a newer state is waiting: it replaces this one, so this one need not land */
+      const wait = WRITE_RETRIES_MS[attempt]
+      /* a newer state is waiting: it replaces this one, so this one need not land (nor is given up) */
+      noteFailedWrite('components', !queue.next && wait === undefined)
       if (queue.next) return
-      const wait = COMPONENT_WRITE_RETRIES_MS[attempt]
       if (wait === undefined) {
         console.error(`[db] component write failed for good: ${key.replace('\0', '/')}`, error)
         return
@@ -360,6 +365,87 @@ export function pendingComponentWrites(canvasId?: string): Promise<unknown> {
   const prefix = canvasId === undefined ? '' : `${canvasId}\0`
   return Promise.allSettled(
     [...componentWrites].filter(([key]) => key.startsWith(prefix)).map(([, queue]) => queue.drained),
+  )
+}
+
+/*
+ * Background row writes. Memory has the change already; the row follows, and nobody awaits it.
+ * Writes to one row (one table, one key) run one at a time, in the order they were made: two
+ * quick saves of a task could otherwise race on the pool and leave the older one in the table.
+ * A write that fails is tried again after each of WRITE_RETRIES_MS (a shutdown cuts the
+ * waits short) before the row's next write runs, so a retry never lands over a newer state.
+ * Each queued write carries its canvas, so deleting a canvas can wait for its rows' writes
+ * instead of having one put a row back afterwards.
+ */
+interface QueuedWrite {
+  canvasId: string | undefined
+  write: Promise<unknown>
+}
+
+const rowWrites = new Map<string, QueuedWrite>()
+
+/* Failed writes since boot, by table (`/healthz/store`): `failed` counts every try that
+   failed, `gaveUp` the writes that failed their last try and are only in memory now. */
+const writeFailures = new Map<string, { failed: number; gaveUp: number }>()
+
+function noteFailedWrite(table: string, gaveUp: boolean) {
+  const counts = writeFailures.get(table) ?? { failed: 0, gaveUp: 0 }
+  counts.failed++
+  if (gaveUp) counts.gaveUp++
+  writeFailures.set(table, counts)
+}
+
+/** Failed database writes since boot, by table, for `/healthz/store`. */
+export function writeFailureCounts(): Record<string, { failed: number; gaveUp: number }> {
+  return Object.fromEntries(writeFailures)
+}
+
+/** Write a row in the background: after the earlier writes queued for the same row, retried
+ *  when it fails. `id` names the row within its table. */
+function queueRowWrite(table: PgTable, id: string, canvasId: string | undefined, write: () => Promise<unknown>) {
+  const name = getTableName(table)
+  swallow(inRowOrder(table, id, canvasId, () => writeRow(name, id, write)))
+}
+
+/** Run `write` in the row's order: after the writes queued for it so far, before later ones.
+ *  Its result is the caller's, a failure included; the row's next write runs either way. An
+ *  awaited write (a page copy, a comment that must land) goes through here once, not retried. */
+function inRowOrder<T>(table: PgTable, id: string, canvasId: string | undefined, write: () => Promise<T>): Promise<T> {
+  const key = `${getTableName(table)}\0${id}`
+  const result = (rowWrites.get(key)?.write ?? Promise.resolve()).then(write)
+  const settled = result.then(
+    () => undefined,
+    () => undefined,
+  )
+  rowWrites.set(key, { canvasId, write: settled })
+  void settled.finally(() => rowWrites.get(key)?.write === settled && rowWrites.delete(key))
+  return result
+}
+
+async function writeRow(table: string, id: string, write: () => Promise<unknown>) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await write()
+      return
+    } catch (error) {
+      const wait = WRITE_RETRIES_MS[attempt]
+      noteFailedWrite(table, wait === undefined)
+      if (wait === undefined) {
+        console.error(`[db] ${table} write failed for good: ${id}`, error)
+        return
+      }
+      console.error(`[db] ${table} write failed, retrying in ${wait}ms: ${id}`, error)
+      await pause(wait)
+    }
+  }
+}
+
+/** Settles once every row write queued so far for this canvas (in `table`, or any) has, its
+ *  retries included. */
+function pendingRowWrites(canvasId: string, table?: PgTable): Promise<unknown> {
+  const prefix = table ? `${getTableName(table)}\0` : ''
+  return Promise.allSettled(
+    [...rowWrites].filter(([key, q]) => q.canvasId === canvasId && key.startsWith(prefix)).map(([, q]) => q.write),
   )
 }
 
@@ -456,7 +542,7 @@ export function deleteComponent(canvasId: string, id: string) {
 export function saveLibraryComponent(snapshot: LibraryComponent) {
   const row = { ...snapshot, code: snapshot.code ?? null, nested: snapshot.nested ?? null }
   const { canvasId: _canvasId, id: _id, ...set } = row
-  swallow(
+  queueRowWrite(t.libraryComponents, `${row.canvasId}\0${row.id}`, row.canvasId, () =>
     db
       .insert(t.libraryComponents)
       .values(row)
@@ -465,7 +551,7 @@ export function saveLibraryComponent(snapshot: LibraryComponent) {
 }
 
 export function deleteLibraryComponent(canvasId: string, id: string) {
-  swallow(
+  queueRowWrite(t.libraryComponents, `${canvasId}\0${id}`, canvasId, () =>
     db
       .delete(t.libraryComponents)
       .where(and(eq(t.libraryComponents.canvasId, canvasId), eq(t.libraryComponents.id, id))),
@@ -488,7 +574,7 @@ export function saveGuideline(canvasId: string, doc: GuidelineDoc) {
     x: doc.x ?? null,
     y: doc.y ?? null,
   }
-  swallow(
+  queueRowWrite(t.guidelines, `${canvasId}\0${doc.name}`, canvasId, () =>
     db
       .insert(t.guidelines)
       .values(row)
@@ -507,7 +593,9 @@ export function saveGuideline(canvasId: string, doc: GuidelineDoc) {
 }
 
 export function deleteGuideline(canvasId: string, name: string) {
-  swallow(db.delete(t.guidelines).where(and(eq(t.guidelines.canvasId, canvasId), eq(t.guidelines.name, name))))
+  queueRowWrite(t.guidelines, `${canvasId}\0${name}`, canvasId, () =>
+    db.delete(t.guidelines).where(and(eq(t.guidelines.canvasId, canvasId), eq(t.guidelines.name, name))),
+  )
 }
 
 function tokenRow(canvasId: string, token: DesignToken) {
@@ -524,23 +612,10 @@ function tokenRow(canvasId: string, token: DesignToken) {
   }
 }
 
-/* Writes to one token run in order: a rename followed by an edit of the
+/* Writes to one token run in order (queueRowWrite): a rename followed by an edit of the
    same row must not let the earlier write land last on a pooled connection. */
-const tokenWrites = new Map<string, Promise<unknown>>()
-
 function queueTokenWrite(canvasId: string, name: string, write: () => Promise<unknown>) {
-  const key = `${canvasId}\0${name}`
-  const prior = tokenWrites.get(key) ?? Promise.resolve()
-  const next = prior.then(write, write)
-  tokenWrites.set(key, next)
-  swallow(next.finally(() => tokenWrites.get(key) === next && tokenWrites.delete(key)))
-}
-
-/** Every queued token write of a canvas, settled: what a canvas delete waits
- *  for, so a save still in the queue cannot put a row back afterwards. */
-function pendingTokenWrites(canvasId: string): Promise<unknown> {
-  const prefix = `${canvasId}\0`
-  return Promise.allSettled([...tokenWrites].filter(([key]) => key.startsWith(prefix)).map(([, write]) => write))
+  queueRowWrite(t.designTokens, `${canvasId}\0${name}`, canvasId, write)
 }
 
 export function saveToken(canvasId: string, token: DesignToken) {
@@ -574,11 +649,14 @@ export function deleteToken(canvasId: string, name: string) {
 const MAX_GUIDELINE_VERSIONS = 50
 
 export function saveGuidelineVersion(canvasId: string, name: string, markdown: string, by: string, at: number) {
-  swallow(appendGuidelineVersion(canvasId, name, markdown, by, at))
+  /* one id for every try, so a retry after a failed trim does not file the snapshot twice */
+  const version = { id: nanoid(10), canvasId, name, markdown, savedAt: at, savedBy: by }
+  queueRowWrite(t.guidelineVersions, `${canvasId}\0${name}`, canvasId, () => appendGuidelineVersion(version))
 }
 
-async function appendGuidelineVersion(canvasId: string, name: string, markdown: string, by: string, at: number) {
-  await db.insert(t.guidelineVersions).values({ id: nanoid(10), canvasId, name, markdown, savedAt: at, savedBy: by })
+async function appendGuidelineVersion(version: typeof t.guidelineVersions.$inferInsert) {
+  const { canvasId, name } = version
+  await db.insert(t.guidelineVersions).values(version).onConflictDoNothing()
   const excess = await db
     .select({ id: t.guidelineVersions.id })
     .from(t.guidelineVersions)
@@ -606,7 +684,7 @@ export function listGuidelineVersions(canvasId: string, name: string) {
 
 /* Design memory: single-shot writes, like guidelines. */
 export function saveReference(canvasId: string, ref: MemoryReference) {
-  swallow(
+  queueRowWrite(t.memoryReferences, ref.id, canvasId, () =>
     db
       .insert(t.memoryReferences)
       .values({
@@ -625,7 +703,9 @@ export function saveReference(canvasId: string, ref: MemoryReference) {
 }
 
 export function deleteReference(id: string) {
-  swallow(db.delete(t.memoryReferences).where(eq(t.memoryReferences.id, id)))
+  queueRowWrite(t.memoryReferences, id, undefined, () =>
+    db.delete(t.memoryReferences).where(eq(t.memoryReferences.id, id)),
+  )
 }
 
 export function saveDecision(canvasId: string, d: DesignDecision) {
@@ -641,7 +721,7 @@ export function saveDecision(canvasId: string, d: DesignDecision) {
     at: d.at,
     distilledAt: d.distilledAt ?? null,
   }
-  swallow(
+  queueRowWrite(t.decisions, row.id, canvasId, () =>
     db
       .insert(t.decisions)
       .values(row)
@@ -663,7 +743,7 @@ export function saveProposal(canvasId: string, p: MemoryProposal) {
     resolvedBy: p.resolvedBy ?? null,
     resolvedAt: p.resolvedAt ?? null,
   }
-  swallow(
+  queueRowWrite(t.memoryProposals, row.id, canvasId, () =>
     db
       .insert(t.memoryProposals)
       .values(row)
@@ -683,7 +763,13 @@ const FRAME_DEBOUNCE_MS = 400
  * every copied frame land together or not at all, so a copy is never half
  * there after a crash. Like saveCanvasCopy, success means durable. */
 export function savePageCopy(c: Canvas, frames: Frame[]): Promise<void> {
-  return awaited(writePageCopy(c, frames))
+  return awaited(copyPage(c, frames))
+}
+
+/* in the canvas row's order (it writes the row): an older queued save, a retry included, must
+   not land over the copy's page list, nor the copy over a newer save */
+function copyPage(c: Canvas, frames: Frame[]): Promise<void> {
+  return inRowOrder(t.canvases, c.id, c.id, () => writePageCopy(c, frames))
 }
 
 async function writePageCopy(c: Canvas, frames: Frame[]): Promise<void> {
@@ -765,6 +851,10 @@ async function writeFrame(f: Frame) {
   writesInFlight.set(f.id, (writesInFlight.get(f.id) ?? 0) + 1)
   try {
     await writeFrameRow(f)
+  } catch (error) {
+    /* not given up: the frame stays dirty, and the idle sweep writes it again (retryFrameWrite) */
+    noteFailedWrite('frames', false)
+    throw error
   } finally {
     const left = (writesInFlight.get(f.id) ?? 1) - 1
     if (left > 0) writesInFlight.set(f.id, left)
@@ -830,6 +920,8 @@ export function retryFrameWrite(f: Frame) {
 /** Move a frame to another page without touching its html, for a frame
  *  whose canvas is not loaded (store.init's repair of an orphaned frame). */
 export function saveFramePage(frameId: string, pageId: string) {
+  /* not retried: the frame's own saves are not in the row queue, so a retry could land over a
+     later move of it. A repair that failed runs again at the next boot. */
   swallow(writeFramePage(frameId, pageId))
 }
 
@@ -1032,6 +1124,8 @@ export function viewAssetsThrough(view: (canvasId: string, html: string) => stri
 /** A frame rendered again in memory with no write of it (a component it uses changed its
  *  markup, store.rerenderFrame): the assets it shows may have changed with the component. */
 export function refreshAssetRefs(frame: Frame) {
+  /* not retried: a frame's saves write its refs outside the row queue, and a late retry could
+     put back older ones. The frame's next save puts a failed one right. */
   swallow(syncAssetRefs(frame, frame.html))
 }
 
@@ -1048,9 +1142,17 @@ async function syncAssetRefs(frame: Pick<Frame, 'id' | 'canvasId'>, html: string
 }
 
 export function deleteCanvas(canvasId: string) {
+  /* a row write of the canvas still queued (a run's reply, then its completion) would
+     otherwise put its row back after the delete: every delete waits for them */
+  const written = pendingRowWrites(canvasId)
+  const purge = (table: PgTable, write: () => Promise<unknown>) =>
+    queueRowWrite(table, canvasId, undefined, async () => {
+      await written
+      await write()
+    })
   /* refs must go before the frames rows the subquery reads */
-  swallow(
-    db
+  purge(t.frames, async () => {
+    await db
       .delete(t.assetRefs)
       .where(
         inArray(
@@ -1058,43 +1160,33 @@ export function deleteCanvas(canvasId: string) {
           db.select({ id: t.frames.id }).from(t.frames).where(eq(t.frames.canvasId, canvasId)),
         ),
       )
-      .then(() => db.delete(t.frames).where(eq(t.frames.canvasId, canvasId))),
-  )
-  /* a queued task or feedback write (a run's reply, then its completion)
-     would otherwise re-insert its row after the delete */
-  swallow(pendingRowWrites(taskWrites, canvasId).then(() => db.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId))))
-  swallow(
-    pendingRowWrites(feedbackWrites, canvasId).then(() =>
-      db.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId)),
-    ),
-  )
-  swallow(db.delete(t.comments).where(eq(t.comments.canvasId, canvasId)))
-  swallow(db.delete(t.activity).where(eq(t.activity.canvasId, canvasId)))
-  swallow(db.delete(t.guidelines).where(eq(t.guidelines.canvasId, canvasId)))
-  swallow(
-    pendingComponentWrites(canvasId).then(async () => {
-      await db.delete(t.components).where(eq(t.components.canvasId, canvasId))
-      await db.delete(t.componentRevisions).where(eq(t.componentRevisions.canvasId, canvasId))
-      const prefix = componentKey(canvasId, '')
-      for (const key of revisionsFiled.keys()) if (key.startsWith(prefix)) revisionsFiled.delete(key)
-    }),
-  )
-  swallow(db.delete(t.storybookSources).where(eq(t.storybookSources.canvasId, canvasId)))
-  swallow(db.delete(t.libraryComponents).where(eq(t.libraryComponents.canvasId, canvasId)))
-  swallow(db.delete(t.guidelineVersions).where(eq(t.guidelineVersions.canvasId, canvasId)))
-  swallow(
-    pendingTokenWrites(canvasId).then(() => db.delete(t.designTokens).where(eq(t.designTokens.canvasId, canvasId))),
-  )
-  swallow(
-    pendingVersionWrites((_, c) => c === canvasId).then(() =>
-      db.delete(t.frameVersions).where(eq(t.frameVersions.canvasId, canvasId)),
-    ),
-  )
-  swallow(db.delete(t.memoryReferences).where(eq(t.memoryReferences.canvasId, canvasId)))
-  swallow(db.delete(t.decisions).where(eq(t.decisions.canvasId, canvasId)))
-  swallow(db.delete(t.memoryProposals).where(eq(t.memoryProposals.canvasId, canvasId)))
-  swallow(db.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId)))
-  swallow(db.delete(t.canvases).where(eq(t.canvases.id, canvasId)))
+    await db.delete(t.frames).where(eq(t.frames.canvasId, canvasId))
+  })
+  purge(t.tasks, () => db.delete(t.tasks).where(eq(t.tasks.canvasId, canvasId)))
+  purge(t.feedback, () => db.delete(t.feedback).where(eq(t.feedback.canvasId, canvasId)))
+  purge(t.comments, () => db.delete(t.comments).where(eq(t.comments.canvasId, canvasId)))
+  purge(t.activity, () => db.delete(t.activity).where(eq(t.activity.canvasId, canvasId)))
+  purge(t.guidelines, () => db.delete(t.guidelines).where(eq(t.guidelines.canvasId, canvasId)))
+  purge(t.components, async () => {
+    await pendingComponentWrites(canvasId)
+    await db.delete(t.components).where(eq(t.components.canvasId, canvasId))
+    await db.delete(t.componentRevisions).where(eq(t.componentRevisions.canvasId, canvasId))
+    const prefix = componentKey(canvasId, '')
+    for (const key of revisionsFiled.keys()) if (key.startsWith(prefix)) revisionsFiled.delete(key)
+  })
+  purge(t.storybookSources, () => db.delete(t.storybookSources).where(eq(t.storybookSources.canvasId, canvasId)))
+  purge(t.libraryComponents, () => db.delete(t.libraryComponents).where(eq(t.libraryComponents.canvasId, canvasId)))
+  purge(t.guidelineVersions, () => db.delete(t.guidelineVersions).where(eq(t.guidelineVersions.canvasId, canvasId)))
+  purge(t.designTokens, () => db.delete(t.designTokens).where(eq(t.designTokens.canvasId, canvasId)))
+  purge(t.frameVersions, async () => {
+    await pendingVersionWrites((_, c) => c === canvasId)
+    await db.delete(t.frameVersions).where(eq(t.frameVersions.canvasId, canvasId))
+  })
+  purge(t.memoryReferences, () => db.delete(t.memoryReferences).where(eq(t.memoryReferences.canvasId, canvasId)))
+  purge(t.decisions, () => db.delete(t.decisions).where(eq(t.decisions.canvasId, canvasId)))
+  purge(t.memoryProposals, () => db.delete(t.memoryProposals).where(eq(t.memoryProposals.canvasId, canvasId)))
+  purge(t.canvasMembers, () => db.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId)))
+  purge(t.canvases, () => db.delete(t.canvases).where(eq(t.canvases.id, canvasId)))
 }
 
 export function deleteFrame(frameId: string) {
@@ -1104,6 +1196,8 @@ export function deleteFrame(frameId: string) {
     clearTimeout(timer)
     frameTimers.delete(frameId)
   }
+  /* not retried: a frame's saves are not in the row queue, so a late retry could delete the row
+     of a frame brought back since */
   swallow(db.delete(t.frames).where(eq(t.frames.id, frameId)))
   swallow(db.delete(t.assetRefs).where(eq(t.assetRefs.frameId, frameId)))
   queueVersionWrite(frameId, versionWrites.get(frameId)?.canvasId ?? '', () =>
@@ -1145,30 +1239,6 @@ function repoCardFields(kind: string | null, payload: string | null): Pick<Agent
     return {}
   }
 }
-
-/* Task rows are written as whole snapshots and never awaited by callers, so
-   two quick edits could otherwise race on the pool and leave the older one
-   in the table. Writes to the same task queue behind each other instead. */
-/* queued writes per row id, with the canvas each belongs to, so deleting a
-   canvas can wait for its rows' writes instead of having one land after */
-interface QueuedWrite {
-  canvasId: string
-  write: Promise<unknown>
-}
-
-/** Chain `write` after the row's earlier writes, in order. */
-function queueRowWrite(queue: Map<string, QueuedWrite>, id: string, canvasId: string, write: () => Promise<unknown>) {
-  const queued = (queue.get(id)?.write ?? Promise.resolve()).then(write, write)
-  queue.set(id, { canvasId, write: queued })
-  swallow(queued.finally(() => queue.get(id)?.write === queued && queue.delete(id)))
-}
-
-/** Settles once every write queued so far for this canvas's rows has. */
-function pendingRowWrites(queue: Map<string, QueuedWrite>, canvasId: string): Promise<unknown> {
-  return Promise.allSettled([...queue.values()].filter((q) => q.canvasId === canvasId).map((q) => q.write))
-}
-
-const taskWrites = new Map<string, QueuedWrite>()
 
 export function saveTask(canvasId: string, task: AgentTask) {
   const row = {
@@ -1218,13 +1288,8 @@ export function saveTask(canvasId: string, task: AgentTask) {
           reply: row.reply,
         },
       })
-  queueRowWrite(taskWrites, task.id, canvasId, write)
+  queueRowWrite(t.tasks, task.id, canvasId, write)
 }
-
-/* One feedback row is often saved twice in a row (its reply, then its
-   completion), and each write carries the whole state. Without an order the
-   older write can land last and undo the newer one, so writes per row queue. */
-const feedbackWrites = new Map<string, QueuedWrite>()
 
 export function saveFeedback(fb: TaskFeedback) {
   const row = {
@@ -1262,16 +1327,19 @@ export function saveFeedback(fb: TaskFeedback) {
           reply: row.reply,
         },
       })
-  queueRowWrite(feedbackWrites, fb.id, fb.canvasId, write)
+  queueRowWrite(t.feedback, fb.id, fb.canvasId, write)
 }
 
 export function saveComment(c: ElementComment) {
-  swallow(writeComment(c))
+  /* as committed now, like a canvas row */
+  const snapshot = { ...c }
+  queueRowWrite(t.comments, c.id, c.canvasId, () => writeComment(snapshot))
 }
 
 /** The comment's write, for a caller that must know it landed. */
 export function saveCommentNow(c: ElementComment): Promise<void> {
-  return awaited(writeComment(c))
+  /* in the comment row's order, like its background saves */
+  return awaited(inRowOrder(t.comments, c.id, c.canvasId, () => writeComment(c)))
 }
 
 async function writeComment(c: ElementComment): Promise<void> {
@@ -1329,17 +1397,20 @@ async function writeComment(c: ElementComment): Promise<void> {
 }
 
 export function saveActivity(canvasId: string, item: ActivityItem) {
-  swallow(
-    db.insert(t.activity).values({
-      id: item.id,
-      canvasId,
-      actorName: item.actorName,
-      actorKind: item.actorKind,
-      actorColor: item.actorColor,
-      message: item.message,
-      frameId: item.frameId ?? null,
-      at: item.at,
-    }),
+  queueRowWrite(t.activity, item.id, canvasId, () =>
+    db
+      .insert(t.activity)
+      .values({
+        id: item.id,
+        canvasId,
+        actorName: item.actorName,
+        actorKind: item.actorKind,
+        actorColor: item.actorColor,
+        message: item.message,
+        frameId: item.frameId ?? null,
+        at: item.at,
+      })
+      .onConflictDoNothing(),
   )
 }
 
@@ -1589,9 +1660,14 @@ export async function hydrate(): Promise<Hydrated> {
     const interruptedCard = isOpenCard && !!row.agentName
     const failedAt = row.failedAt ?? (interruptedCard ? now : undefined)
     const failureReason = row.failureReason ?? (interruptedCard ? interruptedReason : undefined)
-    if (row.endedAt == null && !isOpenCard) swallow(db.update(t.tasks).set({ endedAt }).where(eq(t.tasks.id, row.id)))
+    if (row.endedAt == null && !isOpenCard)
+      queueRowWrite(t.tasks, row.id, row.canvasId, () =>
+        db.update(t.tasks).set({ endedAt }).where(eq(t.tasks.id, row.id)),
+      )
     if (interruptedCard && row.failedAt == null) {
-      swallow(db.update(t.tasks).set({ failedAt, failureReason }).where(eq(t.tasks.id, row.id)))
+      queueRowWrite(t.tasks, row.id, row.canvasId, () =>
+        db.update(t.tasks).set({ failedAt, failureReason }).where(eq(t.tasks.id, row.id)),
+      )
     }
     list.push({
       id: row.id,
@@ -1635,7 +1711,10 @@ export async function hydrate(): Promise<Hydrated> {
       row.failedAt == null
     const failedAt = row.failedAt ?? (interrupted ? now : undefined)
     const failureReason = row.failureReason ?? (interrupted ? interruptedReason : undefined)
-    if (interrupted) swallow(db.update(t.feedback).set({ failedAt, failureReason }).where(eq(t.feedback.id, row.id)))
+    if (interrupted)
+      queueRowWrite(t.feedback, row.id, row.canvasId, () =>
+        db.update(t.feedback).set({ failedAt, failureReason }).where(eq(t.feedback.id, row.id)),
+      )
     list.push({
       id: row.id,
       taskId: row.taskId,
@@ -1669,7 +1748,10 @@ export async function hydrate(): Promise<Hydrated> {
     const interrupted = row.claimedBy != null && row.resolvedAt == null && row.failedAt == null
     const failedAt = row.failedAt ?? (interrupted ? now : undefined)
     const failureReason = row.failureReason ?? (interrupted ? interruptedReason : undefined)
-    if (interrupted) swallow(db.update(t.comments).set({ failedAt, failureReason }).where(eq(t.comments.id, row.id)))
+    if (interrupted)
+      queueRowWrite(t.comments, row.id, row.canvasId, () =>
+        db.update(t.comments).set({ failedAt, failureReason }).where(eq(t.comments.id, row.id)),
+      )
     list.push({
       id: row.id,
       canvasId: row.canvasId,

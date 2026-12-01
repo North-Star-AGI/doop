@@ -1,5 +1,5 @@
 import { nanoid } from 'nanoid'
-import { canvasPages, copyPageName, framePageId, pageFrames, samePages } from '../shared/pages.ts'
+import { canvasPages, copyPageName, framePageId, pageFrames } from '../shared/pages.ts'
 import * as persist from './db/persist.ts'
 import type { LinkAccess } from '../shared/canvasRole.ts'
 import { MAX_GUIDES } from '../shared/guides.ts'
@@ -810,12 +810,13 @@ class Store {
     for (const frame of frames) this.frameIndex.set(frame.id, canvasId)
     /* guides placed while the copy was being written stay alongside; the
        copy keeps only as many of its own as the limit still has room for */
-    const copied = guides.length > 0
     const room = Math.max(0, MAX_GUIDES - (canvas.guides?.length ?? 0))
     if (guides.length > room) guides.splice(room)
     if (guides.length) canvas.guides = [...(canvas.guides ?? []), ...guides]
     canvas.updatedAt = Math.max(canvas.updatedAt, now)
-    if (!samePages(canvas.pages, next) || copied) persist.saveCanvas(canvas)
+    /* always: a canvas save made during the copy was queued with the page list before it, and
+       lands after the copy's own write (persist's row order) */
+    persist.saveCanvas(canvas)
     return { source, page, pages: canvas.pages, frames, guides }
   }
 
