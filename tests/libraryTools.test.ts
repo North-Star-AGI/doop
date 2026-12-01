@@ -25,6 +25,8 @@ const policy = vi.hoisted(() => ({ adminsOnly: false, admin: '' }))
 vi.mock('../server/workspaces.ts', async (original) => ({
   ...(await original<typeof import('../server/workspaces.ts')>()),
   getWorkspace: (id: string) => ({ id, name: 'Team' }),
+  /* the account these tests connect as is in every workspace here */
+  isWorkspaceMember: (_id: string, userId: string | undefined) => userId === OWNER,
   isActive: () => true,
   mayPublishLibrary: (_workspaceId: string, userId: string | undefined) =>
     !policy.adminsOnly || userId === policy.admin,
@@ -259,9 +261,11 @@ describe('workspace library tools', () => {
     const library = workspaceCanvas('Design system', workspace.id)
     const landing = workspaceCanvas('Landing', workspace.id)
     const pricing = workspaceCanvas('Pricing', workspace.id)
-    /* in the workspace, but nothing this account may open: workspace membership is not real here */
+    /* in the workspace, but nothing this account may open: filed in a folder it cannot reach (one
+       that is not there gives nothing) */
     const theirs = store.createCanvas('Theirs', 'someone-else')
     store.setWorkspace(theirs.id, workspace.id)
+    store.setFolder(theirs.id, 'a-folder-kept-from-them')
     await card(library.id)
     await call('publish_library', { canvas_id: library.id })
     const screen = '<!doctype html><html><head></head><body><doop-use component="Card"></doop-use></body></html>'

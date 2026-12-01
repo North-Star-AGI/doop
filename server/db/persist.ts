@@ -23,7 +23,7 @@ import * as t from './schema.ts'
 import { extractAssetIds } from '../assets.ts'
 import { AGENT_ROLES, roleByAgentName } from '../../shared/agents.ts'
 import { isCommunityCategory } from '../../shared/types.ts'
-import { storedLinkAccess } from '../../shared/canvasRole.ts'
+import { storedLinkAccess, type CanvasRole } from '../../shared/canvasRole.ts'
 import { MAX_COMPONENT_HISTORY } from '../../shared/components.ts'
 import type { ComponentDef, ComponentSnapshot, LibraryComponent } from '../../shared/components.ts'
 import type { DesignToken, TokenType } from '../../shared/designTokens.ts'
@@ -157,6 +157,7 @@ function accessColumns(c: Canvas) {
     ownerId: c.ownerId ?? null,
     linkAccess: storedLinkAccess(c.linkAccess) ?? null,
     workspaceId: c.workspaceId ?? null,
+    folderId: c.folderId ?? null,
   }
 }
 
@@ -283,9 +284,26 @@ async function writeCanvasCopy(c: Canvas): Promise<void> {
   }
 }
 
-export function saveMember(canvasId: string, userId: string, addedBy: string, addedAt: number) {
+/** An invite's role: null stands for edit. */
+function storedMemberRole(role: CanvasRole): string | null {
+  return role === 'edit' ? null : role
+}
+
+export function saveMember(canvasId: string, userId: string, addedBy: string, addedAt: number, role: CanvasRole) {
   queueRowWrite(t.canvasMembers, `${canvasId}\0${userId}`, canvasId, () =>
-    db.insert(t.canvasMembers).values({ canvasId, userId, addedBy, addedAt }).onConflictDoNothing(),
+    db
+      .insert(t.canvasMembers)
+      .values({ canvasId, userId, role: storedMemberRole(role), addedBy, addedAt })
+      .onConflictDoNothing(),
+  )
+}
+
+export function saveMemberRole(canvasId: string, userId: string, role: CanvasRole) {
+  queueRowWrite(t.canvasMembers, `${canvasId}\0${userId}`, canvasId, () =>
+    db
+      .update(t.canvasMembers)
+      .set({ role: storedMemberRole(role) })
+      .where(and(eq(t.canvasMembers.canvasId, canvasId), eq(t.canvasMembers.userId, userId))),
   )
 }
 
@@ -2081,6 +2099,7 @@ export async function hydrate(): Promise<Hydrated> {
     ...(isCommunityCategory(c.category) ? { category: c.category } : {}),
     ...(c.copyCount ? { copyCount: c.copyCount } : {}),
     ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}),
+    ...(c.workspaceId && c.folderId ? { folderId: c.folderId } : {}),
     createdAt: c.createdAt,
     updatedAt: c.updatedAt,
     frames: [],
@@ -2088,7 +2107,9 @@ export async function hydrate(): Promise<Hydrated> {
   const byId = new Map(canvases.map((c) => [c.id, c]))
   for (const m of memberRows) {
     const c = byId.get(m.canvasId)
-    if (c) (c.memberIds ??= []).push(m.userId)
+    if (!c) continue
+    ;(c.memberIds ??= []).push(m.userId)
+    if (m.role === 'view' || m.role === 'comment') c.memberRoles = { ...c.memberRoles, [m.userId]: m.role }
   }
   for (const f of frameRows) {
     const frame = {

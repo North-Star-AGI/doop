@@ -89,6 +89,9 @@ export const canvases = pgTable('canvases', {
   /** the shared workspace this canvas lives in; null = the owner's personal
    *  space. Every workspace member can open a workspace canvas. */
   workspaceId: text('workspace_id'),
+  /** the folder of its workspace it is filed in (folders below); null = the
+   *  workspace's top level */
+  folderId: text('folder_id'),
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 })
@@ -129,6 +132,12 @@ export const workspaces = pgTable('workspaces', {
   /** 'off': no canvas in it may be shared by link or listed in the Community
    *  gallery; null allows both (each canvas's owner decides) */
   linkSharing: text('link_sharing'),
+  /** 'approvers': only folder approvers and the owner/admins mark frames
+   *  approved; null is everyone who can edit the canvas */
+  approvals: text('approvals'),
+  /** 'off': its members keep no canvases in their personal space, every new
+   *  one is filed here; null allows them */
+  personalCanvases: text('personal_canvases'),
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 })
@@ -175,10 +184,74 @@ export const canvasMembers = pgTable(
   {
     canvasId: text('canvas_id').notNull(),
     userId: text('user_id').notNull(),
+    /** 'view' | 'comment'; null = edit */
+    role: text('role'),
     addedBy: text('added_by').notNull(),
     addedAt: bigint('added_at', { mode: 'number' }).notNull(),
   },
   (t) => [primaryKey({ columns: [t.canvasId, t.userId] })],
+)
+
+/** A folder in a workspace (shared/folders.ts, server/folders.ts). Who may
+ *  open the canvases in it is set on its top-level folder: `access` for the
+ *  workspace's other members plus folder_grants; a subfolder follows its
+ *  top-level folder and stores no access of its own. */
+export const folders = pgTable(
+  'folders',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    /** the folder it sits in; null = top level */
+    parentId: text('parent_id'),
+    name: text('name').notNull(),
+    /** top-level folders: 'none' | 'view' | 'comment'; null = edit */
+    access: text('access'),
+    createdBy: text('created_by').notNull(),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+    updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+  },
+  (t) => [index('folders_workspace_idx').on(t.workspaceId)],
+)
+
+/** Who a top-level folder is shared with, and as what: a person or a user
+ *  group, 'view' | 'comment' | 'edit' | 'approve'. */
+export const folderGrants = pgTable(
+  'folder_grants',
+  {
+    folderId: text('folder_id').notNull(),
+    /** 'user' | 'group' */
+    principalType: text('principal_type').notNull(),
+    principalId: text('principal_id').notNull(),
+    role: text('role').notNull(),
+    addedBy: text('added_by').notNull(),
+    addedAt: bigint('added_at', { mode: 'number' }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.folderId, t.principalType, t.principalId] })],
+)
+
+/** A named set of a workspace's members, which folders are shared with. */
+export const userGroups = pgTable(
+  'user_groups',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    name: text('name').notNull(),
+    createdBy: text('created_by').notNull(),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+    updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+  },
+  (t) => [index('user_groups_workspace_idx').on(t.workspaceId)],
+)
+
+export const userGroupMembers = pgTable(
+  'user_group_members',
+  {
+    groupId: text('group_id').notNull(),
+    userId: text('user_id').notNull(),
+    addedBy: text('added_by').notNull(),
+    addedAt: bigint('added_at', { mode: 'number' }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.groupId, t.userId] }), index('user_group_members_user_idx').on(t.userId)],
 )
 
 export const frames = pgTable(

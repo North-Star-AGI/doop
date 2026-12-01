@@ -2,19 +2,43 @@ import { describe, expect, it, vi } from 'vitest'
 import type { Canvas } from '../shared/types.ts'
 
 /* The access matrix behind every canvas gate (REST, the WS room, MCP): who
- * reads, who comments, who edits. Workspace membership is stubbed so the
- * matrix needs no database. */
+ * reads, who comments, who edits and who approves. Workspace membership,
+ * folders and their grants are stubbed so the matrix needs no database. */
+const world = vi.hoisted(() => ({
+  /* who is in each workspace; 'ws-locked' has switched link sharing off */
+  members: { 'ws-1': ['owner', 'teammate', 'admin', 'approver', 'viewer'], 'ws-locked': ['owner'] } as Record<
+    string,
+    string[]
+  >,
+  approvals: 'editors' as 'editors' | 'approvers',
+  folders: new Map<string, { id: string; workspaceId: string; parentId: string | null; access: string }>(),
+  /* folder id -> user id -> role */
+  grants: new Map<string, Record<string, string>>(),
+}))
 vi.mock('../server/workspaces.ts', () => ({
-  isWorkspaceMember: (workspaceId: string, userId: string) => workspaceId === 'ws-1' && userId === 'teammate',
-  hasRole: () => false,
-  /* 'ws-locked' has switched link sharing off */
+  getWorkspace: (id: string) => (world.members[id] ? { id, approvals: world.approvals } : undefined),
+  isWorkspaceMember: (workspaceId: string, userId: string | undefined) =>
+    !!userId && !!world.members[workspaceId]?.includes(userId),
+  hasRole: (workspaceId: string, userId: string | undefined) =>
+    userId === 'admin' && !!world.members[workspaceId]?.includes(userId),
   linkSharingAllowed: (workspaceId: string | undefined) => workspaceId !== 'ws-locked',
+}))
+vi.mock('../server/folders.ts', () => ({
+  getFolder: (id: string | undefined) => (id ? world.folders.get(id) : undefined),
+  rootFolder: (id: string) => {
+    let folder = world.folders.get(id)
+    while (folder?.parentId) folder = world.folders.get(folder.parentId)
+    return folder
+  },
+  grantedRole: (folderId: string, userId: string) => world.grants.get(folderId)?.[userId] ?? null,
 }))
 
 const {
   canAccessCanvas,
+  canApproveCanvas,
   canCommentCanvas,
   canEditCanvas,
+  canManageCanvas,
   canvasRole,
   guestCanvasRole,
   hasDurableCanvasAccess,
@@ -76,6 +100,77 @@ describe('canvasRole', () => {
 
   it('keeps ownerless legacy canvases open so they can be claimed', () => {
     expect(canvasRole(undefined, canvas({ ownerId: undefined }))).toBe('edit')
+  })
+})
+
+describe('folders, invites and approvers', () => {
+  world.folders.set('board', { id: 'board', workspaceId: 'ws-1', parentId: null, access: 'none' })
+  world.folders.set('board-q3', { id: 'board-q3', workspaceId: 'ws-1', parentId: 'board', access: 'edit' })
+  world.folders.set('marketing', { id: 'marketing', workspaceId: 'ws-1', parentId: null, access: 'view' })
+  world.grants.set('board', { viewer: 'view' })
+  world.grants.set('marketing', { approver: 'approve', viewer: 'edit' })
+
+  it('a private folder shows its canvases to the people it is shared with and to admins only', () => {
+    const deck = canvas({ folderId: 'board', memberIds: [] })
+    expect(canvasRole('teammate', deck)).toBeNull()
+    expect(canvasRole('viewer', deck)).toBe('view')
+    expect(canvasRole('admin', deck)).toBe('edit')
+    /* having made it grants nothing inside a workspace */
+    expect(canvasRole('owner', deck)).toBeNull()
+    expect(canManageCanvas('owner', deck)).toBe(false)
+    expect(canManageCanvas('admin', deck)).toBe(true)
+  })
+
+  it('a subfolder follows its top-level folder, whatever it stores', () => {
+    const deck = canvas({ folderId: 'board-q3', memberIds: [] })
+    expect(canvasRole('teammate', deck)).toBeNull()
+    expect(canvasRole('viewer', deck)).toBe('view')
+  })
+
+  it('an open folder gives everyone its level, and its grants more', () => {
+    const ebook = canvas({ folderId: 'marketing', memberIds: [] })
+    expect(canvasRole('teammate', ebook)).toBe('view')
+    expect(canvasRole('viewer', ebook)).toBe('edit')
+    expect(canvasRole('approver', ebook)).toBe('edit')
+  })
+
+  it('a folder that is gone gives members nothing', () => {
+    const lost = canvas({ folderId: 'deleted', memberIds: [] })
+    expect(canvasRole('teammate', lost)).toBeNull()
+    expect(canvasRole('admin', lost)).toBe('edit')
+  })
+
+  it('an invite carries its own role, and the highest grant wins', () => {
+    const invited = canvas({ folderId: 'board', memberIds: ['teammate'], memberRoles: { teammate: 'comment' } })
+    expect(canvasRole('teammate', invited)).toBe('comment')
+    expect(canvasRole('teammate', canvas({ workspaceId: undefined, memberRoles: { member: 'view' } }))).toBe(null)
+    expect(canvasRole('member', canvas({ workspaceId: undefined, memberRoles: { member: 'view' } }))).toBe('view')
+    expect(canvasRole('teammate', canvas({ folderId: 'marketing', memberIds: ['teammate'] }))).toBe('edit')
+  })
+
+  it('someone who left the workspace keeps only what an invite or link gives them', () => {
+    const made = canvas({ ownerId: 'leaver', memberIds: [] })
+    expect(canvasRole('leaver', made)).toBeNull()
+    expect(hasDurableCanvasAccess('leaver', made, 'view')).toBe(false)
+  })
+
+  it('approvers only: editors edit but only approvers and admins approve', () => {
+    const ebook = canvas({ folderId: 'marketing', memberIds: [], linkAccess: 'edit' })
+    const loose = canvas({ memberIds: [] })
+    expect(canApproveCanvas('viewer', ebook)).toBe(true)
+    world.approvals = 'approvers'
+    try {
+      expect(canEditCanvas('viewer', ebook)).toBe(true)
+      expect(canApproveCanvas('viewer', ebook)).toBe(false)
+      expect(canApproveCanvas('approver', ebook)).toBe(true)
+      expect(canApproveCanvas('admin', ebook)).toBe(true)
+      expect(canApproveCanvas('stranger', ebook)).toBe(false) // an edit link
+      expect(canApproveCanvas('teammate', loose)).toBe(false) // the top level: admins only
+      expect(canApproveCanvas('admin', loose)).toBe(true)
+      expect(canApproveCanvas('teammate', ebook)).toBe(false) // views it
+    } finally {
+      world.approvals = 'editors'
+    }
   })
 })
 

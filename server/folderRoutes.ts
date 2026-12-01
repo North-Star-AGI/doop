@@ -1,0 +1,307 @@
+import express from 'express'
+import { inArray } from 'drizzle-orm'
+import { db } from './db/index.ts'
+import * as authSchema from './db/auth-schema.ts'
+import { store } from './store.ts'
+import * as folders from './folders.ts'
+import { canManageFolder, folderRoleFor } from './access.ts'
+import { hasRole, isWorkspaceMember, requireWorkspace } from './workspaces.ts'
+import { avatarUrl } from '../shared/avatar.ts'
+import {
+  MAX_FOLDER_DEPTH,
+  MAX_FOLDER_NAME,
+  MAX_GROUP_NAME,
+  folderRoleAllows,
+  isFolderAccess,
+  isFolderRole,
+  isPrincipalType,
+  type FolderDetail,
+  type FolderGrant,
+  type FolderSummary,
+  type UserGroup,
+} from '../shared/folders.ts'
+
+/**
+ * Folders and user groups of a workspace, under /api/workspaces/:id
+ * (shared/folders.ts; the gate is server/access.ts). Any member sees the
+ * folders they may open and the workspace's groups, and adds folders where they
+ * may add canvases. Who a top-level folder is shared with, and the groups
+ * themselves, are the workspace owner's and admins'.
+ */
+
+export const folderRouter = express.Router()
+
+/** A write that takes access away is saved before it answers (server/folders.ts):
+ *  one the database refused changed nothing, and the admin is told so. */
+function writeFailed(res: express.Response, err: unknown, error: string) {
+  console.error('[folders] write failed', err)
+  return res.status(500).json({ error })
+}
+
+function cleanName(value: unknown, max: number): string {
+  return typeof value === 'string' ? value.trim().slice(0, max) : ''
+}
+
+function summaryOf(folder: folders.FolderRecord, viewerId: string): FolderSummary | null {
+  const role = folderRoleFor(viewerId, folder.id)
+  if (!role) return null
+  const root = folders.rootFolder(folder.id)
+  return {
+    id: folder.id,
+    workspaceId: folder.workspaceId,
+    ...(folder.parentId ? { parentId: folder.parentId } : {}),
+    name: folder.name,
+    access: root?.access ?? 'none',
+    role,
+    manage: canManageFolder(viewerId, folder.id),
+    canvasCount: store.countFolderCanvases(folder.id),
+    createdAt: folder.createdAt,
+    updatedAt: folder.updatedAt,
+  }
+}
+
+async function detailOf(folder: folders.FolderRecord, viewerId: string): Promise<FolderDetail | null> {
+  const summary = summaryOf(folder, viewerId)
+  if (!summary) return null
+  const root = folders.rootFolder(folder.id)
+  const list = root ? folders.grantsOn(root.id) : []
+  const userIds = list.filter((g) => g.principalType === 'user').map((g) => g.principalId)
+  const rows = userIds.length
+    ? await db
+        .select({
+          id: authSchema.user.id,
+          name: authSchema.user.name,
+          email: authSchema.user.email,
+          image: authSchema.user.image,
+        })
+        .from(authSchema.user)
+        .where(inArray(authSchema.user.id, userIds))
+    : []
+  const people = new Map(rows.map((r) => [r.id, r]))
+  const grants = list.flatMap((g): FolderGrant[] => {
+    if (g.principalType === 'group') {
+      const group = folders.getGroup(g.principalId)
+      if (!group) return []
+      return [{ ...g, name: group.name, memberCount: folders.groupMemberIds(group.id).length }]
+    }
+    const person = people.get(g.principalId)
+    return [
+      {
+        ...g,
+        name: person?.name ?? 'Unknown',
+        ...(person ? { email: person.email } : {}),
+        ...(avatarUrl(person?.image) ? { image: avatarUrl(person?.image) } : {}),
+      },
+    ]
+  })
+  /* groups first, then people, each by name */
+  grants.sort((a, b) => a.principalType.localeCompare(b.principalType) || a.name.localeCompare(b.name))
+  return { ...summary, grants }
+}
+
+function groupOf(group: folders.GroupRecord): UserGroup {
+  return {
+    id: group.id,
+    workspaceId: group.workspaceId,
+    name: group.name,
+    memberIds: folders.groupMemberIds(group.id),
+    createdAt: group.createdAt,
+    updatedAt: group.updatedAt,
+  }
+}
+
+/** The folder, when it is in this workspace and the caller may see it; else a 404. */
+function requireFolder(req: express.Request, res: express.Response, workspaceId: string, folderId: string) {
+  const folder = folders.getFolder(folderId)
+  if (!folder || folder.workspaceId !== workspaceId || !folderRoleFor(req.user!.id, folder.id)) {
+    res.status(404).json({ error: 'folder not found' })
+    return null
+  }
+  return folder
+}
+
+function requireGroup(res: express.Response, workspaceId: string, groupId: string) {
+  const group = folders.getGroup(groupId)
+  if (!group || group.workspaceId !== workspaceId) {
+    res.status(404).json({ error: 'group not found' })
+    return null
+  }
+  return group
+}
+
+/* ---- folders ---- */
+
+folderRouter.get('/:id/folders', (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id)
+  if (!ws) return
+  const list = folders.foldersIn(ws.id).flatMap((f) => summaryOf(f, req.user!.id) ?? [])
+  res.json({ folders: list })
+})
+
+folderRouter.post('/:id/folders', (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id)
+  if (!ws) return
+  const name = cleanName(req.body?.name, MAX_FOLDER_NAME)
+  if (!name) return res.status(400).json({ error: 'name required' })
+  const parentId: unknown = req.body?.parentId ?? null
+  if (parentId !== null && typeof parentId !== 'string')
+    return res.status(400).json({ error: 'parentId must be a folder id or null' })
+  if (parentId) {
+    const parent = folders.getFolder(parentId)
+    const role = parent?.workspaceId === ws.id ? folderRoleFor(req.user!.id, parent.id) : null
+    if (!parent || !role) return res.status(404).json({ error: 'folder not found' })
+    if (!folderRoleAllows(role, 'edit')) return res.status(403).json({ error: 'you cannot add folders there' })
+    if (folders.depthOf(parent.id) >= MAX_FOLDER_DEPTH)
+      return res.status(400).json({ error: `folders go ${MAX_FOLDER_DEPTH} levels deep at most` })
+  }
+  const folder = folders.createFolder(ws.id, name, parentId, req.user!.id)
+  res.json(summaryOf(folder, req.user!.id))
+})
+
+folderRouter.get('/:id/folders/:folderId', async (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id)
+  if (!ws) return
+  const folder = requireFolder(req, res, ws.id, req.params.folderId)
+  if (!folder) return
+  res.json(await detailOf(folder, req.user!.id))
+})
+
+folderRouter.patch('/:id/folders/:folderId', async (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id)
+  if (!ws) return
+  const folder = requireFolder(req, res, ws.id, req.params.folderId)
+  if (!folder) return
+  const name = req.body?.name === undefined ? undefined : cleanName(req.body.name, MAX_FOLDER_NAME)
+  const access: unknown = req.body?.access
+  if (name === '') return res.status(400).json({ error: 'name required' })
+  if (access !== undefined && !isFolderAccess(access))
+    return res.status(400).json({ error: 'access must be none, view, comment or edit' })
+  if (name === undefined && access === undefined) return res.status(400).json({ error: 'nothing to change' })
+  if (!canManageFolder(req.user!.id, folder.id))
+    return res.status(403).json({ error: 'only workspace admins can change this folder' })
+  if (access !== undefined) {
+    if (folder.parentId) return res.status(400).json({ error: 'a subfolder is shared like the folder it is in' })
+    if (!hasRole(ws.id, req.user!.id, 'admin'))
+      return res.status(403).json({ error: 'only workspace admins can change who sees a folder' })
+    if (access !== folder.access) {
+      try {
+        await folders.setFolderAccess(folder, access)
+      } catch (err) {
+        return writeFailed(res, err, 'could not change who sees this folder')
+      }
+    }
+  }
+  if (name !== undefined && name !== folder.name) folders.renameFolder(folder, name)
+  res.json(await detailOf(folder, req.user!.id))
+})
+
+folderRouter.delete('/:id/folders/:folderId', (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id)
+  if (!ws) return
+  const folder = requireFolder(req, res, ws.id, req.params.folderId)
+  if (!folder) return
+  if (!canManageFolder(req.user!.id, folder.id))
+    return res.status(403).json({ error: 'only workspace admins can delete this folder' })
+  /* emptied first, so nothing in it is ever shown to more people by accident */
+  if (store.countFolderCanvases(folder.id) || folders.hasSubfolders(folder.id))
+    return res.status(409).json({ error: 'folder_not_empty', message: 'move or delete what is in it first' })
+  folders.deleteFolder(folder)
+  res.json({ ok: true })
+})
+
+/* Share a top-level folder with a person or a group, change their role, or
+   (role null) stop sharing it with them. */
+folderRouter.put('/:id/folders/:folderId/grants', async (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id, 'admin')
+  if (!ws) return
+  const folder = requireFolder(req, res, ws.id, req.params.folderId)
+  if (!folder) return
+  if (folder.parentId) return res.status(400).json({ error: 'a subfolder is shared like the folder it is in' })
+  const { principalType, principalId } = req.body ?? {}
+  const role: unknown = req.body?.role ?? null
+  if (!isPrincipalType(principalType) || typeof principalId !== 'string')
+    return res.status(400).json({ error: 'principalType (user or group) and principalId are required' })
+  if (role !== null && !isFolderRole(role))
+    return res.status(400).json({ error: 'role must be view, comment, edit, approve or null' })
+  const known =
+    principalType === 'user'
+      ? isWorkspaceMember(ws.id, principalId)
+      : folders.getGroup(principalId)?.workspaceId === ws.id
+  if (!known)
+    return res.status(404).json({ error: `no ${principalType === 'user' ? 'member' : 'group'} with that id here` })
+  try {
+    await folders.setGrant(folder, { principalType, principalId }, role, req.user!.id)
+  } catch (err) {
+    return writeFailed(res, err, 'could not change who this folder is shared with')
+  }
+  res.json(await detailOf(folder, req.user!.id))
+})
+
+/* ---- groups ---- */
+
+folderRouter.get('/:id/groups', (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id)
+  if (!ws) return
+  res.json({ groups: folders.groupsIn(ws.id).map(groupOf) })
+})
+
+folderRouter.post('/:id/groups', (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id, 'admin')
+  if (!ws) return
+  const name = cleanName(req.body?.name, MAX_GROUP_NAME)
+  if (!name) return res.status(400).json({ error: 'name required' })
+  if (folders.groupsIn(ws.id).some((g) => g.name.toLowerCase() === name.toLowerCase()))
+    return res.status(409).json({ error: 'a group with that name exists' })
+  res.json(groupOf(folders.createGroup(ws.id, name, req.user!.id)))
+})
+
+folderRouter.patch('/:id/groups/:groupId', (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id, 'admin')
+  if (!ws) return
+  const group = requireGroup(res, ws.id, req.params.groupId)
+  if (!group) return
+  const name = cleanName(req.body?.name, MAX_GROUP_NAME)
+  if (!name) return res.status(400).json({ error: 'name required' })
+  if (folders.groupsIn(ws.id).some((g) => g.id !== group.id && g.name.toLowerCase() === name.toLowerCase()))
+    return res.status(409).json({ error: 'a group with that name exists' })
+  folders.renameGroup(group, name)
+  res.json(groupOf(group))
+})
+
+folderRouter.delete('/:id/groups/:groupId', async (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id, 'admin')
+  if (!ws) return
+  const group = requireGroup(res, ws.id, req.params.groupId)
+  if (!group) return
+  try {
+    await folders.deleteGroup(group)
+  } catch (err) {
+    return writeFailed(res, err, 'could not delete the group')
+  }
+  res.json({ ok: true })
+})
+
+folderRouter.put('/:id/groups/:groupId/members/:userId', (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id, 'admin')
+  if (!ws) return
+  const group = requireGroup(res, ws.id, req.params.groupId)
+  if (!group) return
+  if (!isWorkspaceMember(ws.id, req.params.userId))
+    return res.status(404).json({ error: 'not a member of this workspace' })
+  folders.addGroupMember(group, req.params.userId, req.user!.id)
+  res.json(groupOf(group))
+})
+
+folderRouter.delete('/:id/groups/:groupId/members/:userId', async (req, res) => {
+  const ws = requireWorkspace(req, res, req.params.id, 'admin')
+  if (!ws) return
+  const group = requireGroup(res, ws.id, req.params.groupId)
+  if (!group) return
+  try {
+    if (!(await folders.removeGroupMember(group, req.params.userId)))
+      return res.status(404).json({ error: 'not in this group' })
+  } catch (err) {
+    return writeFailed(res, err, 'could not take them out of the group')
+  }
+  res.json(groupOf(group))
+})

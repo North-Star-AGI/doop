@@ -2,13 +2,15 @@ import { and, eq, inArray, or, isNull } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import * as authSchema from './db/auth-schema.ts'
 import { workspaceMemberIds } from './workspaces.ts'
+import { hasDurableCanvasAccess } from './access.ts'
 import { avatarUrl } from '../shared/avatar.ts'
 import { resolvePersonMentions, type ResolvedMentions } from '../shared/personMentions.ts'
 import type { Canvas, ElementComment } from '../shared/types.ts'
 import { commentThread } from './actions.ts'
 
 /** The people a comment on this canvas may @mention: everyone who has it for
- *  good (the owner, invited members, the members of its workspace). Share-link
+ *  good (the owner, invited members, the members of its workspace its folder
+ *  lets in). Share-link
  *  visitors are not listed: a link is not a membership, and their names would
  *  reach everyone else holding it. */
 function mentionableIds(canvas: Canvas): string[] {
@@ -16,7 +18,8 @@ function mentionableIds(canvas: Canvas): string[] {
   if (canvas.ownerId) ids.add(canvas.ownerId)
   for (const id of canvas.memberIds ?? []) ids.add(id)
   if (canvas.workspaceId) for (const id of workspaceMemberIds(canvas.workspaceId)) ids.add(id)
-  return [...ids]
+  /* a workspace member outside the canvas's folder is not on it */
+  return [...ids].filter((id) => hasDurableCanvasAccess(id, canvas, 'view'))
 }
 
 export interface CanvasPerson {

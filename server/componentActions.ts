@@ -78,6 +78,7 @@ import {
   publishable,
   publishedOn,
   publishLibrary as writeLibrary,
+  serves,
   snapshotClosure,
   unpublishLibrary as dropLibrary,
   type LibraryChangeEntry,
@@ -1890,12 +1891,13 @@ export function libraryStatus(canvas: Canvas): LibraryStatus {
 }
 
 /** The workspace's canvases using what this library publishes, and which of their
- *  links are behind its latest publication: where a publish still has to be pulled. */
+ *  links are behind its latest publication: where a publish still has to be pulled.
+ *  Only canvases it still serves: one past the private folder it moved into is not. */
 export function libraryConsumers(canvas: Canvas) {
   if (!canvas.workspaceId) return []
   const snapshots = publishedOn(canvas.id)
   return store.allCanvases().flatMap((other) => {
-    if (other.id === canvas.id || other.workspaceId !== canvas.workspaceId) return []
+    if (other.id === canvas.id || !serves(canvas, other)) return []
     const linked = activeComponents(other.components).filter(
       (def) => def.source?.library && def.source.canvasId === canvas.id,
     )

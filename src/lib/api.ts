@@ -23,6 +23,16 @@ import type { WebhookDeliveryResult, WebhookEventType, WebhookInfo } from '../..
 import type { AgentFeedbackKind, AgentFeedbackReport } from '../../shared/agentFeedback'
 import type { ProductFeedbackInput } from '../../shared/productFeedback'
 import type {
+  ApprovalPolicy,
+  FolderAccess,
+  FolderDetail,
+  FolderRole,
+  FolderSummary,
+  PersonalCanvasPolicy,
+  PrincipalType,
+  UserGroup,
+} from '../../shared/folders'
+import type {
   ActivityItem,
   ClientCanvas,
   CanvasMeta,
@@ -44,7 +54,7 @@ import type {
 } from '../../shared/types'
 import type { Automation, AutomationRun, AutomationTrigger, Schedule, Step } from '../../shared/automations'
 import type { BillingInterval, Plan } from '../../shared/billing'
-import type { LinkAccess } from '../../shared/canvasRole'
+import type { CanvasRole, LinkAccess } from '../../shared/canvasRole'
 import type { CommentAnchorInput } from '../../shared/comments'
 import type {
   ComponentCode,
@@ -178,6 +188,8 @@ export interface CanvasMember {
   /** the profile photo's URL when the person uploaded one */
   image?: string
   owner: boolean
+  /** what an invited member may do; unset for the owner */
+  role?: CanvasRole
 }
 
 /** A write-only design-sync key: apps embed its secret in the doop-sync
@@ -628,11 +640,15 @@ export const api = {
   deleteCanvas: (id: string) => req(`/api/canvases/${id}`, { method: 'DELETE' }),
   homeActivity: () => req<HomeActivity[]>('/api/home/activity'),
   canvasActivity: (canvasId: string) => req<ActivityItem[]>(`/api/canvases/${canvasId}/activity`),
-  createCanvas: (name: string, workspaceId?: string) =>
-    req<ClientCanvas>('/api/canvases', { method: 'POST', body: JSON.stringify({ name, workspaceId }) }),
+  /* a folder implies its workspace; neither is where the person's new canvases go */
+  createCanvas: (name: string, workspaceId?: string, folderId?: string) =>
+    req<ClientCanvas>('/api/canvases', { method: 'POST', body: JSON.stringify({ name, workspaceId, folderId }) }),
   /* file a canvas in a workspace, or back in its owner's personal space (null) */
   moveCanvas: (id: string, workspaceId: string | null) =>
     req(`/api/canvases/${id}/workspace`, { method: 'PUT', body: JSON.stringify({ workspaceId }) }),
+  /* file a workspace canvas in one of its folders, or on its top level (null) */
+  moveCanvasToFolder: (id: string, folderId: string | null) =>
+    req(`/api/canvases/${id}/folder`, { method: 'PUT', body: JSON.stringify({ folderId }) }),
   duplicateCanvas: (id: string) => req<ClientCanvas>(`/api/canvases/${id}/duplicate`, { method: 'POST' }),
   claimCanvas: (id: string) => req(`/api/canvases/${id}/claim`, { method: 'POST' }),
   renameCanvas: (id: string, name: string) =>
@@ -651,8 +667,10 @@ export const api = {
   copyCommunityCanvas: (id: string) => req<ClientCanvas>(`/api/community/${id}/copy`, { method: 'POST' }),
   /* collaborators: the owner plus invited members */
   listMembers: (canvasId: string) => req<CanvasMember[]>(`/api/canvases/${canvasId}/members`),
-  inviteMember: (canvasId: string, email: string) =>
-    req<CanvasMember>(`/api/canvases/${canvasId}/members`, { method: 'POST', body: JSON.stringify({ email }) }),
+  inviteMember: (canvasId: string, email: string, role: CanvasRole = 'edit') =>
+    req<CanvasMember>(`/api/canvases/${canvasId}/members`, { method: 'POST', body: JSON.stringify({ email, role }) }),
+  setMemberRole: (canvasId: string, userId: string, role: CanvasRole) =>
+    req(`/api/canvases/${canvasId}/members/${userId}`, { method: 'PATCH', body: JSON.stringify({ role }) }),
   removeMember: (canvasId: string, userId: string) =>
     req(`/api/canvases/${canvasId}/members/${userId}`, { method: 'DELETE' }),
   /* design-sync keys for the embeddable snippet */
@@ -1093,6 +1111,55 @@ export const api = {
     req<WorkspaceSummary>(`/api/workspaces/${id}`, { method: 'PATCH', body: JSON.stringify({ libraryPublish }) }),
   setLinkSharing: (id: string, linkSharing: LinkSharingPolicy) =>
     req<WorkspaceSummary>(`/api/workspaces/${id}`, { method: 'PATCH', body: JSON.stringify({ linkSharing }) }),
+  setApprovals: (id: string, approvals: ApprovalPolicy) =>
+    req<WorkspaceSummary>(`/api/workspaces/${id}`, { method: 'PATCH', body: JSON.stringify({ approvals }) }),
+  setPersonalCanvases: (id: string, personalCanvases: PersonalCanvasPolicy) =>
+    req<WorkspaceSummary>(`/api/workspaces/${id}`, { method: 'PATCH', body: JSON.stringify({ personalCanvases }) }),
+  /* folders: where a workspace's canvases sit, and who sees them */
+  listFolders: (workspaceId: string) => req<{ folders: FolderSummary[] }>(`/api/workspaces/${workspaceId}/folders`),
+  createFolder: (workspaceId: string, name: string, parentId?: string) =>
+    req<FolderSummary>(`/api/workspaces/${workspaceId}/folders`, {
+      method: 'POST',
+      body: JSON.stringify({ name, parentId: parentId ?? null }),
+    }),
+  getFolder: (workspaceId: string, folderId: string) =>
+    req<FolderDetail>(`/api/workspaces/${workspaceId}/folders/${folderId}`),
+  updateFolder: (workspaceId: string, folderId: string, patch: { name?: string; access?: FolderAccess }) =>
+    req<FolderDetail>(`/api/workspaces/${workspaceId}/folders/${folderId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteFolder: (workspaceId: string, folderId: string) =>
+    req(`/api/workspaces/${workspaceId}/folders/${folderId}`, { method: 'DELETE' }),
+  /** share a top-level folder with a person or group at `role`; null stops sharing it with them */
+  setFolderGrant: (
+    workspaceId: string,
+    folderId: string,
+    principal: { principalType: PrincipalType; principalId: string },
+    role: FolderRole | null,
+  ) =>
+    req<FolderDetail>(`/api/workspaces/${workspaceId}/folders/${folderId}/grants`, {
+      method: 'PUT',
+      body: JSON.stringify({ ...principal, role }),
+    }),
+  /* user groups: named sets of a workspace's members that folders are shared with */
+  listGroups: (workspaceId: string) => req<{ groups: UserGroup[] }>(`/api/workspaces/${workspaceId}/groups`),
+  createGroup: (workspaceId: string, name: string) =>
+    req<UserGroup>(`/api/workspaces/${workspaceId}/groups`, { method: 'POST', body: JSON.stringify({ name }) }),
+  renameGroup: (workspaceId: string, groupId: string, name: string) =>
+    req<UserGroup>(`/api/workspaces/${workspaceId}/groups/${groupId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  deleteGroup: (workspaceId: string, groupId: string) =>
+    req(`/api/workspaces/${workspaceId}/groups/${groupId}`, { method: 'DELETE' }),
+  addGroupMember: (workspaceId: string, groupId: string, userId: string) =>
+    req<UserGroup>(`/api/workspaces/${workspaceId}/groups/${groupId}/members/${userId}`, {
+      method: 'PUT',
+      body: '{}',
+    }),
+  removeGroupMember: (workspaceId: string, groupId: string, userId: string) =>
+    req<UserGroup>(`/api/workspaces/${workspaceId}/groups/${groupId}/members/${userId}`, { method: 'DELETE' }),
   setWorkspaceSeats: (id: string, seats: number) =>
     req<WorkspaceSummary>(`/api/workspaces/${id}/billing/seats`, { method: 'PUT', body: JSON.stringify({ seats }) }),
   deleteWorkspace: (id: string) => req(`/api/workspaces/${id}`, { method: 'DELETE' }),

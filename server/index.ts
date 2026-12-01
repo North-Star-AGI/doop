@@ -77,15 +77,19 @@ import { addCanvasFont, uploadedFontResult } from './canvasFontUpload.ts'
 import { MAX_FONT_BYTES } from '../shared/fonts.ts'
 import { tokensCss, tokensMarkdown, tokensTailwind, type TokenEdit, type TokenResult } from '../shared/designTokens.ts'
 import {
+  canApproveCanvas,
   canEditCanvas,
   canManageCanvas,
   canvasRole,
+  canvasesFor,
   guestCanvasRole,
   hasDurableCanvasAccess,
   isAdmin,
+  mayFileIn,
+  ownsCanvas,
   roomMessageNeeds,
 } from './access.ts'
-import { isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
+import { isCanvasRole, isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import { auth, initAuth, syncAdmins, getUserName, loginProvidersConfig } from './auth.ts'
 import { getInstanceSettings, hydrateInstanceSettings, loginPolicy } from './instanceSettings.ts'
 import { adminRouter } from './admin.ts'
@@ -96,6 +100,8 @@ import { consentClient, legacyOAuthRequest, MCP_SCOPES, OAuthRequestError } from
 import { integrationsRouter, relayDesktopCallback } from './integrations.ts'
 import { extensions } from './extensions.ts'
 import * as workspaces from './workspaces.ts'
+import * as folders from './folders.ts'
+import { folderRouter } from './folderRoutes.ts'
 import { uploadCap } from './entitlements.ts'
 import { startStallWatchdog } from './stallWatchdog.ts'
 import { startMemoryLog } from './memoryLog.ts'
@@ -228,6 +234,7 @@ if (data.canvases.length === 0 && (await persist.importLegacyJson())) {
 }
 store.init(data.canvases)
 await workspaces.hydrateWorkspaces() // before the first request: canvasRole reads membership
+await folders.hydrateFolders() // and folders and groups
 await hydrateInstanceSettings() // the sign-in policy, read on every signup
 await webhooks.hydrateWebhooks()
 await hydrateFonts() // before the first request: frame writes add the faces they use
@@ -443,6 +450,11 @@ function connRole(conn: Conn): CanvasRole | null {
   return conn.userId ? canvasRole(conn.userId, canvas) : guestCanvasRole(canvas)
 }
 
+function connApprover(conn: Conn): boolean {
+  const canvas = store.getCanvas(conn.canvasId)
+  return !!canvas && !!conn.userId && !conn.silent && canApproveCanvas(conn.userId, canvas)
+}
+
 /* After a share-link change: everyone in the room learns their new role (the
    editor goes read-only, or back), and anyone left with no access at all is
    disconnected rather than kept on the live feed. */
@@ -453,7 +465,7 @@ function refreshRoomRoles(canvasId: string) {
       conn.ws.close(4403, 'no access')
       continue
     }
-    send(conn.ws, { type: 'role', role })
+    send(conn.ws, { type: 'role', role, approver: connApprover(conn) })
     /* the room now drops this visitor's editing messages, including the one
        that would clear their badge, so clear it for them */
     if (!roleAllows(role, 'edit') && conn.presence.activeFrameId) {
@@ -471,6 +483,18 @@ function sharingClosed(canvasId: string) {
   refreshRoomRoles(canvasId)
 }
 workspaces.onCanvasSharingClosed(sharingClosed)
+
+/* Who may see what inside a workspace changed (a folder's sharing, a group, a
+   member's role or departure, its approval setting): every open room in it
+   hears each connection's role, actor sockets reconnect with theirs, and the
+   members' dashboards refetch. */
+folders.onAccessChanged((workspaceId) => {
+  for (const canvas of store.allCanvases()) {
+    if (canvas.workspaceId !== workspaceId) continue
+    refreshRoomRoles(canvas.id)
+  }
+  userEvents.notifyUsers(workspaces.workspaceMemberIds(workspaceId), { type: 'canvases' })
+})
 
 function send(ws: WebSocket, msg: ServerMessage) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg))
@@ -1659,6 +1683,7 @@ app.use('/api/community', communityRouter)
 app.use('/api/automations', automationsRouter)
 app.use('/api/integrations', integrationsRouter)
 app.use('/api/workspaces', workspaces.workspacesRouter)
+app.use('/api/workspaces', folderRouter)
 app.use('/api/live-activities', liveActivitiesRouter)
 startLiveActivityDelivery()
 app.use('/api/billing', billing.billingRouter)
@@ -1775,7 +1800,7 @@ app.delete('/api/mcp-connections/:clientId', async (req, res) => {
 })
 
 app.get('/api/canvases', async (req, res) => {
-  const list = workspaces.canvasesFor(req.user!.id)
+  const list = canvasesFor(req.user!.id)
   /* the people on each canvas (owner first, then invited members) resolve
      to names in one query — the home tiles wear them as an avatar stack */
   const peopleIds = new Set<string>()
@@ -1829,26 +1854,63 @@ function requireGrowableWorkspace(req: express.Request, res: express.Response, w
   return ws
 }
 
+/* Where a new canvas of this person's goes when they name no workspace: their
+   personal space, unless a workspace of theirs keeps every canvas (personal
+   canvases off). Null when the answer was sent (two such workspaces, or one
+   that cannot grow). */
+function newCanvasHome(req: express.Request, res: express.Response): { workspaceId?: string } | null {
+  const home = workspaces.personalCanvasHome(req.user!.id)
+  if (home === 'ambiguous') {
+    res.status(400).json({
+      error: 'personal_canvases_off',
+      message: 'your workspaces keep every canvas: say which workspace this one goes in',
+    })
+    return null
+  }
+  if (!home) return {}
+  return requireGrowableWorkspace(req, res, home.workspaceId) ? home : null
+}
+
 app.post('/api/canvases', (req, res) => {
   const name = String(req.body?.name || 'Untitled canvas')
-  const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : undefined
+  const folderId = typeof req.body?.folderId === 'string' ? req.body.folderId : undefined
+  const folder = folderId ? folders.getFolder(folderId) : undefined
+  if (folderId && !folder) return res.status(404).json({ error: 'folder not found' })
+  const named = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : folder?.workspaceId
+  const place = named ? { workspaceId: named } : newCanvasHome(req, res)
+  if (!place) return
+  const { workspaceId } = place
   if (workspaceId && !requireGrowableWorkspace(req, res, workspaceId)) return
-  res.json(withWireComponents(store.createCanvas(name, req.user!.id, workspaceId)))
+  if (folder && (folder.workspaceId !== workspaceId || !mayFileIn(req.user!.id, folder.workspaceId, folder.id)))
+    return res.status(403).json({ error: 'you cannot add canvases to that folder' })
+  res.json(withWireComponents(store.createCanvas(name, req.user!.id, workspaceId, folder?.id)))
 })
 
 app.post('/api/canvases/:id/duplicate', async (req, res) => {
   const source = store.getCanvas(req.params.id)
   if (!source) return res.status(404).json({ error: 'not found' })
   if (!hasDurableCanvasAccess(req.user!.id, source)) return res.status(403).json({ error: 'access denied' })
-  /* a copy stays in the workspace when the copier is a member of it and the
-     workspace may still take canvases; otherwise it lands in their personal space */
+  /* a copy stays beside its source (its folder, or the workspace's top level)
+     when the copier is a member who may add there and the workspace may still
+     take canvases; otherwise it goes where their new canvases go */
   const sourceWs = source.workspaceId ? workspaces.getWorkspace(source.workspaceId) : undefined
-  const workspaceId =
-    sourceWs && workspaces.isWorkspaceMember(sourceWs.id, req.user!.id) && workspaces.isActive(sourceWs)
-      ? sourceWs.id
+  const besideSource =
+    sourceWs && workspaces.isActive(sourceWs) && mayFileIn(req.user!.id, sourceWs.id, source.folderId)
+      ? { workspaceId: sourceWs.id, ...(source.folderId ? { folderId: source.folderId } : {}) }
       : undefined
+  /* a folder's canvas copied by someone who cannot add to that folder (invited
+     to the one canvas) goes nowhere more people see it than the folder lets:
+     their personal space, or, where their workspace keeps every canvas, nowhere */
+  const outOfFolder = !besideSource && !!sourceWs && !!source.folderId
+  if (outOfFolder && workspaces.personalCanvasHome(req.user!.id) !== null)
+    return res.status(403).json({
+      error: 'folder_copy_refused',
+      message: 'this canvas is in a folder you cannot add to, and your workspace keeps every canvas',
+    })
+  const place = besideSource ?? (outOfFolder ? {} : newCanvasHome(req, res))
+  if (!place) return
   try {
-    const copy = await store.duplicateCanvas(source.id, req.user!.id, req.user!.name, { workspaceId })
+    const copy = await store.duplicateCanvas(source.id, req.user!.id, req.user!.name, place)
     res.json(copy && withWireComponents(copy))
   } catch (error) {
     reportError(error, { where: 'canvas.duplicate', req })
@@ -1863,6 +1925,7 @@ app.get('/api/canvases/:id', (req, res) => {
     res.json({
       ...withWireComponents(c),
       role: canvasRole(req.user!.id, c),
+      approver: canApproveCanvas(req.user!.id, c),
       landingPageId: landingPageOf(c),
       team: teamOfCanvas(c),
     })
@@ -1877,7 +1940,7 @@ const LINK_SHARING_OFF = 'this workspace’s admins have turned off sharing outs
 app.put('/api/canvases/:id/publish', (req, res) => {
   const c = requireCanvas(req, res, req.params.id, 'edit')
   if (!c) return
-  if (c.ownerId !== req.user!.id) return res.status(403).json({ error: 'only the owner can publish a canvas' })
+  if (!ownsCanvas(req.user!.id, c)) return res.status(403).json({ error: 'only the owner can publish a canvas' })
   if (!workspaces.linkSharingAllowed(c.workspaceId))
     return res.status(403).json({ error: LINK_SHARING_OFF, code: 'link_sharing_off' })
   if (!publishableFrames(c).length) return res.status(400).json({ error: 'add a frame before publishing' })
@@ -1890,7 +1953,7 @@ app.put('/api/canvases/:id/publish', (req, res) => {
 app.delete('/api/canvases/:id/publish', (req, res) => {
   const c = requireCanvas(req, res, req.params.id, 'edit')
   if (!c) return
-  if (c.ownerId !== req.user!.id) return res.status(403).json({ error: 'only the owner can unpublish a canvas' })
+  if (!ownsCanvas(req.user!.id, c)) return res.status(403).json({ error: 'only the owner can unpublish a canvas' })
   store.unpublishCanvas(c.id)
   res.json({ ok: true })
 })
@@ -1907,6 +1970,11 @@ app.put('/api/canvases/:id/workspace', (req, res) => {
     return res.status(400).json({ error: 'workspaceId must be a workspace id or null' })
   if (!canManageCanvas(req.user!.id, c))
     return res.status(403).json({ error: 'only the canvas owner or a workspace admin can move it' })
+  if (target === null && c.workspaceId && workspaces.getWorkspace(c.workspaceId)?.personalCanvases === 'off')
+    return res.status(403).json({
+      error: 'personal_canvases_off',
+      message: 'this workspace keeps every canvas: it cannot move to a personal space',
+    })
   if (target !== null) {
     if (target === c.workspaceId) return res.json({ ok: true })
     /* an admin's say over a workspace canvas ends at moving it out: re-homing
@@ -1926,6 +1994,29 @@ app.put('/api/canvases/:id/workspace', (req, res) => {
   res.json({ ok: true })
 })
 
+/* File a canvas in a folder of its workspace, or (null) on its top level.
+   Who sees it follows the folder, so it takes the canvas's owner or a workspace
+   admin, and the right to add canvases where it goes. */
+app.put('/api/canvases/:id/folder', (req, res) => {
+  const c = requireCanvas(req, res, req.params.id, 'edit')
+  if (!c) return
+  const target: unknown = req.body?.folderId
+  if (target !== null && typeof target !== 'string')
+    return res.status(400).json({ error: 'folderId must be a folder id or null' })
+  if (!c.workspaceId) return res.status(400).json({ error: 'only a workspace canvas goes in a folder' })
+  if ((target ?? undefined) === c.folderId) return res.json({ ok: true })
+  if (!canManageCanvas(req.user!.id, c))
+    return res.status(403).json({ error: 'only the canvas owner or a workspace admin can move it' })
+  if (!mayFileIn(req.user!.id, c.workspaceId, target ?? undefined))
+    return res.status(403).json({ error: 'you cannot add canvases to that folder' })
+  store.setFolder(c.id, target ?? undefined)
+  afterCommit(() => {
+    refreshRoomRoles(c.id)
+    userEvents.notifyUsers(workspaces.workspaceMemberIds(c.workspaceId!), { type: 'canvases' })
+  })
+  res.json({ ok: true })
+})
+
 app.post('/api/canvases/:id/claim', (req, res) => {
   const c = store.claimCanvas(req.params.id, req.user!.id)
   if (!c) return res.status(409).json({ error: 'not found or already owned' })
@@ -1935,7 +2026,7 @@ app.post('/api/canvases/:id/claim', (req, res) => {
 
 /* recent activity across all of the user's canvases, for the home dashboard */
 app.get('/api/home/activity', async (req, res) => {
-  const names = new Map(workspaces.canvasesFor(req.user!.id).map((c) => [c.id, c.name]))
+  const names = new Map(canvasesFor(req.user!.id).map((c) => [c.id, c.name]))
   const items = await persist.readRecentActivity([...names.keys()], 14)
   res.json(items.map((item) => ({ ...item, canvasName: names.get(item.canvasId) ?? '' })))
 })
@@ -1966,7 +2057,7 @@ app.patch('/api/canvases/:id', (req, res) => {
   const { name, linkAccess } = req.body ?? {}
   /* the link policy is the owner's alone — collaborators can rename, not lock */
   if (linkAccess !== undefined) {
-    if (c.ownerId !== req.user!.id) return res.status(403).json({ error: 'only the owner can change link access' })
+    if (!ownsCanvas(req.user!.id, c)) return res.status(403).json({ error: 'only the owner can change link access' })
     if (!isLinkAccess(linkAccess))
       return res.status(400).json({ error: 'linkAccess must be "none", "view", "comment" or "edit"' })
     if (linkAccess !== 'none' && !workspaces.linkSharingAllowed(c.workspaceId))
@@ -2011,6 +2102,7 @@ app.get('/api/canvases/:id/members', async (req, res) => {
       email: byId.get(id)?.email ?? '',
       image: avatarUrl(byId.get(id)?.image),
       owner: id === c.ownerId,
+      ...(id === c.ownerId ? {} : { role: c.memberRoles?.[id] ?? 'edit' }),
     })),
   )
 })
@@ -2031,9 +2123,12 @@ app.get('/api/canvases/:id/people', async (req, res) => {
 app.post('/api/canvases/:id/members', async (req, res) => {
   const c = requireCanvas(req, res, req.params.id, 'edit')
   if (!c) return
-  if (c.ownerId !== req.user!.id) return res.status(403).json({ error: 'only the owner can invite people' })
+  if (!canManageCanvas(req.user!.id, c))
+    return res.status(403).json({ error: 'only the owner or a workspace admin can invite people' })
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : ''
   if (!email) return res.status(400).json({ error: 'email required' })
+  const role: unknown = req.body?.role ?? 'edit'
+  if (!isCanvasRole(role)) return res.status(400).json({ error: 'role must be view, comment or edit' })
   const [row] = await db
     .select({
       id: authSchema.user.id,
@@ -2046,21 +2141,39 @@ app.post('/api/canvases/:id/members', async (req, res) => {
   if (!row) return res.status(404).json({ error: 'no doop account with that email — ask them to sign up first' })
   if (row.id === c.ownerId) return res.status(400).json({ error: 'the owner already has access' })
   const isNew = !c.memberIds?.includes(row.id)
-  store.addMember(c.id, row.id, req.user!.id)
+  store.addMember(c.id, row.id, req.user!.id, role)
   if (isNew) {
     void emailShare(req.user!, row.id, c)
     userEvents.notifyUsers([row.id], { type: 'canvases' })
-  }
-  res.json({ userId: row.id, name: row.name, email: row.email, image: avatarUrl(row.image), owner: false })
+  } else store.setMemberRole(c.id, row.id, role)
+  afterCommit(() => refreshRoomRoles(c.id))
+  res.json({ userId: row.id, name: row.name, email: row.email, image: avatarUrl(row.image), owner: false, role })
 })
 
+/* What one invited person may do on the canvas: view, comment or edit. */
+app.patch('/api/canvases/:id/members/:userId', (req, res) => {
+  const c = requireCanvas(req, res, req.params.id, 'edit')
+  if (!c) return
+  if (!canManageCanvas(req.user!.id, c))
+    return res.status(403).json({ error: 'only the owner or a workspace admin can change what people may do' })
+  const role: unknown = req.body?.role
+  if (!isCanvasRole(role)) return res.status(400).json({ error: 'role must be view, comment or edit' })
+  if (!store.setMemberRole(c.id, req.params.userId, role)) return res.status(404).json({ error: 'not a collaborator' })
+  afterCommit(() => refreshRoomRoles(c.id))
+  res.json({ ok: true, role })
+})
+
+/* Take someone off the canvas: whoever may invite (its owner, the workspace's
+   admins), or the person themselves, leaving */
 app.delete('/api/canvases/:id/members/:userId', (req, res) => {
   const c = requireCanvas(req, res, req.params.id, 'view')
   if (!c) return
-  if (c.ownerId !== req.user!.id && req.params.userId !== req.user!.id)
-    return res.status(403).json({ error: 'only the owner can remove collaborators' })
+  if (!canManageCanvas(req.user!.id, c) && req.params.userId !== req.user!.id)
+    return res.status(403).json({ error: 'only the owner or a workspace admin can remove collaborators' })
   if (!store.removeMember(c.id, req.params.userId)) return res.status(404).json({ error: 'not a collaborator' })
   userEvents.notifyUsers([req.params.userId], { type: 'canvases' })
+  /* an open tab of theirs stops hearing the room */
+  afterCommit(() => refreshRoomRoles(c.id))
   res.json({ ok: true })
 })
 
@@ -2977,8 +3090,7 @@ app.get('/api/canvases/:id/component-libraries', (req, res) => {
   if (!canvas) return
   const shared = librariesForCanvas(canvas)
   const sharedIds = new Set(shared.map((library) => library.canvasId))
-  const others = workspaces
-    .canvasesFor(req.user!.id)
+  const others = canvasesFor(req.user!.id)
     .filter((meta) => meta.id !== canvas.id && !sharedIds.has(meta.id))
     .sort((a, b) => b.updatedAt - a.updatedAt)
   res.json([
@@ -3107,8 +3219,13 @@ function workspaceLibraryConsumers(libraryCanvasId: string) {
 app.get('/api/workspaces/:id/libraries', (req, res) => {
   if (!workspaces.isWorkspaceMember(req.params.id, req.user!.id))
     return res.status(404).json({ error: 'workspace not found' })
+  /* the ones this person can open: a library in a private folder is listed to the people inside */
+  const theirs = librariesOfWorkspace(req.params.id).filter((library) => {
+    const source = store.getCanvas(library.canvasId)
+    return !!source && hasDurableCanvasAccess(req.user!.id, source, 'view')
+  })
   res.json(
-    librariesOfWorkspace(req.params.id).map((library) => ({
+    theirs.map((library) => ({
       id: library.canvasId,
       name: library.name,
       components: library.components.length,
@@ -3359,6 +3476,9 @@ app.put(
   writeRoute(async (req, res) => {
     const current = requireFrame(req, res, req.params.id, 'edit', req.body?.expectedUpdatedAt)
     if (!current) return
+    const canvas = store.getCanvas(current.canvasId)
+    if (!canvas || !canApproveCanvas(req.user!.id, canvas))
+      return res.status(403).json({ error: 'not_approver', message: 'only approvers can approve frames here' })
     const { status, expectedUpdatedAt } = req.body ?? {}
     if (expectedUpdatedAt === undefined)
       return res.status(400).json({ error: 'expectedUpdatedAt is required to approve the reviewed version' })
@@ -4072,7 +4192,13 @@ function joinAsGuest(
     composes,
     sent,
   })
-  const { guidelines: _guidelines, references: _references, memberIds: _memberIds, ...shown } = opened.canvas
+  const {
+    guidelines: _guidelines,
+    references: _references,
+    memberIds: _memberIds,
+    memberRoles: _memberRoles,
+    ...shown
+  } = opened.canvas
   send(ws, {
     type: 'init',
     canvas: { ...shown, role, landingPageId: landingPageOf(canvas), team: teamOfCanvas(canvas) },
@@ -4230,7 +4356,13 @@ wss.on('connection', (ws, upgradeReq) => {
       const agents = [...(agentPresences.get(msg.canvasId)?.values() ?? [])]
       send(ws, {
         type: 'init',
-        canvas: { ...opened.canvas, role, landingPageId: landingPageOf(canvas), team: teamOfCanvas(canvas) },
+        canvas: {
+          ...opened.canvas,
+          role,
+          approver: !silent && canApproveCanvas(session.user.id, canvas),
+          landingPageId: landingPageOf(canvas),
+          team: teamOfCanvas(canvas),
+        },
         loadedPageIds: opened.loadedPageIds,
         presences: [...others, ...agents],
         /* read when the Activity tab opens (GET /api/canvases/:id/activity); empty for a browser

@@ -108,6 +108,7 @@ export const stage: Catalog['stage'] = {
   approvalPrompt: 'Aprove esta tela para avisar sua equipe e os agentes que ela está pronta para ser construída.',
   saving: 'Salvando…',
   approvalWait: 'Aguarde as alterações terminarem de salvar antes de aprovar.',
+  approvalApproversOnly: 'Só aprovadores podem aprovar frames aqui.',
 
   /* comments */
   commentOnElement: 'Deixe um comentário neste elemento…',

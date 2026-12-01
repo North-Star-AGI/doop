@@ -24,12 +24,13 @@ import { MAX_FONT_BYTES } from '../shared/fonts.ts'
 import { addCanvasFont, uploadedFontResult } from './canvasFontUpload.ts'
 import * as actions from './actions.ts'
 import { deliverRepoCard, readRepoFilesFor, repoCardBrief, repoCardTask } from './githubRecon.ts'
-import { canvasRole } from './access.ts'
+import { canApproveCanvas, canvasRole, canvasesFor, folderRoleFor, mayFileIn } from './access.ts'
 import { roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import { isAgentKeySecret, verifyAgentKey } from './agentKeys.ts'
 import { touchMcpToken } from './mcpConnections.ts'
 import { MCP_SCOPES, mcpGrant } from './mcpOAuth.ts'
 import * as workspaces from './workspaces.ts'
+import * as folders from './folders.ts'
 import { getUserName, isBanned } from './auth.ts'
 import { capture, captureThrottled } from './analytics.ts'
 import { captureFeature } from './featureEvents.ts'
@@ -527,16 +528,52 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     /* '' matches no ownerId: a session without a user sees nothing */
     async () =>
       text(
-        workspaces.canvasesFor(ownerId ?? '').map((m) => ({
+        canvasesFor(ownerId ?? '').map((m) => ({
           ...m,
           ...(m.workspaceId
             ? { workspace_id: m.workspaceId, workspace_name: workspaces.getWorkspace(m.workspaceId)?.name }
             : {}),
           /* count what get_canvas will actually return — demo frames are hidden from agents */
           frameCount: store.getCanvas(m.id)?.frames.filter((f) => !f.demo).length ?? m.frameCount,
+          ...(m.folderId ? { folder_id: m.folderId, folder_name: folders.getFolder(m.folderId)?.name } : {}),
           guidelinesCount: store.getGuidelines(m.id).length,
         })),
       ),
+  )
+
+  server.registerTool(
+    'list_folders',
+    {
+      title: 'List workspace folders',
+      description:
+        "List the folders of the connected user's workspaces that they may open: id, name, workspace, parent folder, and their role in it (view, comment, edit or approve). A new canvas goes in a folder with create_canvas's folder_id, which needs edit or approve; what a folder holds is visible only to the people it is shared with.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      inputSchema: {
+        workspace_id: z.string().optional().describe('Only this workspace’s folders'),
+      },
+    },
+    async ({ workspace_id }) => {
+      const ids = workspaces.workspaceIdsFor(ownerId ?? '').filter((id) => !workspace_id || id === workspace_id)
+      return text(
+        ids.flatMap((id) =>
+          folders.foldersIn(id).flatMap((folder) => {
+            const role = folderRoleFor(ownerId, folder.id)
+            if (!role) return []
+            return [
+              {
+                id: folder.id,
+                name: folder.name,
+                workspace_id: id,
+                workspace_name: workspaces.getWorkspace(id)?.name,
+                ...(folder.parentId ? { parent_id: folder.parentId } : {}),
+                role,
+                can_add_canvases: mayFileIn(ownerId, id, folder.id),
+              },
+            ]
+          }),
+        ),
+      )
+    },
   )
 
   /* ChatGPT shows this when several Doop accounts are connected — the
@@ -564,25 +601,48 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     {
       title: 'Create a canvas',
       description:
-        'Create a new design canvas. Returns the canvas id, which is part of the shareable URL (/c/<id>). Pass workspace_id (from list_canvases) to create it inside a shared workspace so every member can open it.',
+        'Create a new design canvas. Returns the canvas id, which is part of the shareable URL (/c/<id>). Pass workspace_id (from list_canvases) to create it inside a shared workspace, and folder_id (from list_folders) to file it in one of its folders, where only the people the folder is shared with see it. A workspace that keeps every canvas (no personal canvases) takes it when you pass neither.',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       inputSchema: {
         name: z.string().trim().min(1).max(MAX_CANVAS_NAME).describe('Canvas name'),
         workspace_id: z.string().optional().describe('Create inside this shared workspace'),
+        folder_id: z.string().optional().describe('File it in this folder of the workspace (list_folders)'),
         agent_name: agentName.optional(),
       },
     },
-    async ({ name, workspace_id }) => {
-      if (workspace_id) {
-        const ws = workspaces.getWorkspace(workspace_id)
-        if (!ws || !workspaces.isWorkspaceMember(ws.id, ownerId)) return err(`no workspace with id ${workspace_id}`)
+    async ({ name, workspace_id: workspaceArg, folder_id: folderArg }) => {
+      /* a client that fills in every optional field sends '' for one it leaves
+         out: that is no workspace named, never a way round personal canvases off */
+      const workspace_id = workspaceArg || undefined
+      const folder_id = folderArg || undefined
+      const folder = folder_id ? folders.getFolder(folder_id) : undefined
+      if (folder_id && (!folder || !folderRoleFor(ownerId, folder.id))) return err(`no folder with id ${folder_id}`)
+      if (folder && workspace_id && folder.workspaceId !== workspace_id)
+        return err(`folder ${folder.id} is not in workspace ${workspace_id}`)
+      const home = workspace_id || folder ? null : workspaces.personalCanvasHome(ownerId ?? '')
+      if (home === 'ambiguous')
+        return err(
+          'your workspaces keep every canvas (no personal canvases): pass workspace_id to say which one this goes in (list_canvases shows them)',
+        )
+      const workspaceId = workspace_id ?? folder?.workspaceId ?? home?.workspaceId
+      if (workspaceId) {
+        const ws = workspaces.getWorkspace(workspaceId)
+        if (!ws || !workspaces.isWorkspaceMember(ws.id, ownerId)) return err(`no workspace with id ${workspaceId}`)
         if (!workspaces.isActive(ws))
           return err(`workspace "${ws.name}" needs a Team plan before canvases can be added`)
       }
+      if (folder && !mayFileIn(ownerId, folder.workspaceId, folder.id))
+        return err(`this account may only view the folder "${folder.name}": it cannot add canvases there`)
       /* owned by the connecting user — an ownerless canvas would be invisible
          on every dashboard (and was once visible on all of them) */
-      const canvas = store.createCanvas(name, ownerId, workspace_id)
-      return text({ id: canvas.id, name: canvas.name, url: `/c/${canvas.id}` })
+      const canvas = store.createCanvas(name, ownerId, workspaceId, folder?.id)
+      return text({
+        id: canvas.id,
+        name: canvas.name,
+        url: `/c/${canvas.id}`,
+        ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        ...(folder ? { folder_id: folder.id } : {}),
+      })
     },
   )
 
@@ -2015,8 +2075,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
           actor,
           canRead: (id) => !!canvasFor(id, 'view'),
           canEdit: (id) => !!canvasFor(id, 'edit'),
-          readableCanvases: () =>
-            workspaces.canvasesFor(ownerId ?? '').flatMap((meta) => store.getCanvas(meta.id) ?? []),
+          readableCanvases: () => canvasesFor(ownerId ?? '').flatMap((meta) => store.getCanvas(meta.id) ?? []),
           userId: ownerId,
         })
         if (!outcome.ok) return err(outcome.error)
@@ -2297,6 +2356,11 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       if (!ownerId || !owner) return err('this connection is not signed in to a Doop account')
       const found = frameFor(frame_id, 'edit')
       if (!found) return noFrame(frame_id)
+      const approving = store.getCanvas(found.canvasId)
+      if (!approving || !canApproveCanvas(ownerId, approving))
+        return err(
+          'only approvers may approve frames in this folder, and this account is not one: ask an approver to sign it off',
+        )
       const actor = actorFrom(agent_name)
       arrive(found.canvasId, agent_name)
       const result = await runCanvasWrite(found.canvasId, {

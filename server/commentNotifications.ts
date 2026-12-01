@@ -1,7 +1,7 @@
 import * as actions from './actions.ts'
 import { store } from './store.ts'
 import { workspaceMemberIds } from './workspaces.ts'
-import { canAccessCanvas } from './access.ts'
+import { canAccessCanvas, hasDurableCanvasAccess } from './access.ts'
 import { mailerConfigured, sendMail } from './mailer.ts'
 import { mailableForComments, type Mailable } from './notificationPrefs.ts'
 import { commentLink, settingsLink } from './links.ts'
@@ -51,12 +51,16 @@ const batches = new Map<string, Batch>() // `${userId}\n${canvasId}`
 /** User ids a comment is news to. Pure given the in-memory canvas and thread. */
 export function recipientsFor(canvas: Canvas, comment: ElementComment, actorKind: ActorKind): string[] {
   const ids = new Set<string>()
-  if (canvas.ownerId) ids.add(canvas.ownerId)
-  for (const id of canvas.memberIds ?? []) ids.add(id)
-  if (canvas.workspaceId) for (const id of workspaceMemberIds(canvas.workspaceId)) ids.add(id)
+  /* the people it is shared with for good, as far as that still holds: the
+     share link counts for nobody here, or one link at any level would mail a
+     private folder's comments to the rest of its workspace */
+  const durable = [canvas.ownerId, ...(canvas.memberIds ?? [])]
+  if (canvas.workspaceId) durable.push(...workspaceMemberIds(canvas.workspaceId))
+  for (const id of durable) if (id && hasDurableCanvasAccess(id, canvas, 'view')) ids.add(id)
   /* share-link visitors leave no durable trace — the thread they wrote in is
-     the only record that they care about it */
-  for (const c of actions.commentThread(comment)) if (c.fromUserId) ids.add(c.fromUserId)
+     the only record that they care about it, and the link may still let them in */
+  for (const c of actions.commentThread(comment))
+    if (c.fromUserId && canAccessCanvas(c.fromUserId, canvas)) ids.add(c.fromUserId)
   if (actorKind === 'user' && comment.fromUserId) ids.delete(comment.fromUserId)
   return [...ids]
 }

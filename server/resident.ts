@@ -88,9 +88,8 @@ import {
   libraryFeatureEvent,
   runComponentTool,
 } from './componentTools.ts'
-import { canvasRole } from './access.ts'
+import { canApproveCanvas, canvasRole, canvasesFor } from './access.ts'
 import { roleAllows } from '../shared/canvasRole.ts'
-import { canvasesFor } from './workspaces.ts'
 import {
   PreviewQueryError,
   previewCombinations,
@@ -2615,6 +2614,11 @@ async function runResidentTool(
         const requester = runState.requesterId
         if (!requester || !canEditCanvas(requester, canvasId))
           return fail('approval is set for the person who asked, and nobody who can edit this canvas asked')
+        const approving = store.getCanvas(canvasId)
+        if (!approving || !canApproveCanvas(requester, approving))
+          return fail(
+            'only approvers may approve frames in this folder, and the person who asked is not one: ask an approver to sign it off',
+          )
         const name = await getUserName(requester)
         if (!name) return fail('the person who asked could not be found')
         const result = await runCanvasWrite(canvasId, {

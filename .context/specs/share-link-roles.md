@@ -13,8 +13,10 @@ an account.
 private, so older rows (`edit` or `NULL`) keep working with no migration.
 
 `canvasRole(userId, canvas)` in `server/access.ts` answers `'edit' | 'comment' | 'view' | null`:
-ownerless legacy canvases are `edit` (so they can be claimed); the owner, invited members and
-workspace members are `edit`; everyone else gets the link's level, or `null`. Three gates sit on
+ownerless legacy canvases are `edit` (so they can be claimed); the owner of a personal canvas edits,
+invited members get their invite's role, and workspace members get what the workspace and the
+canvas's folder give them ([folders-and-groups.md](folders-and-groups.md)); the link's level adds to
+that, and the highest wins. Three gates sit on
 it: `canAccessCanvas` (read), `canCommentCanvas` and `canEditCanvas`. `hasDurableCanvasAccess`
 is unchanged and never counts a share link at any level, so sync keys, GitHub connections,
 webhooks, automations and live activities stay out of reach of link visitors.

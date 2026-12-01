@@ -109,6 +109,7 @@ export const stage = {
   approvalPrompt: 'Approve this screen to let your team and agents know it’s ready to build.',
   saving: 'Saving…',
   approvalWait: 'Wait for changes to finish saving before approving.',
+  approvalApproversOnly: 'Only approvers can approve frames here.',
 
   /* comments */
   commentOnElement: 'Leave a comment on this element…',

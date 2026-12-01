@@ -287,7 +287,7 @@ function handle(msg: ServerMessage) {
         s.setCanvas(msg.canvas, msg.loadedPageIds ?? canvasPages(msg.canvas).map((page) => page.id))
         /* drops a tool the role does not allow, e.g. on a rejoin after the
          owner turned the link to view-only */
-        s.setRole(msg.canvas.role ?? 'edit')
+        s.setRole(msg.canvas.role ?? 'edit', msg.canvas.approver ?? true)
         /* someone who cannot edit came to look: they start on the Hand tool,
          the way Figma opens a file for a viewer. A reconnect keeps their pick. */
         if (firstJoin && !roleAllows(msg.canvas.role ?? 'edit', 'edit')) s.setTool('hand')
@@ -318,7 +318,7 @@ function handle(msg: ServerMessage) {
       }, PAGE_RETRY_MS)
       break
     case 'role':
-      s.setRole(msg.role)
+      s.setRole(msg.role, msg.approver)
       break
     case 'presence:join':
       if (msg.presence.clientId !== me) s.upsertPresence(msg.presence)

@@ -1,7 +1,7 @@
 import { nanoid } from 'nanoid'
 import { canvasPages, copyPageName, framePageId, pageFrames } from '../shared/pages.ts'
 import * as persist from './db/persist.ts'
-import type { LinkAccess } from '../shared/canvasRole.ts'
+import type { CanvasRole, LinkAccess } from '../shared/canvasRole.ts'
 import { MAX_GUIDES } from '../shared/guides.ts'
 import { remapFrameTargets } from '../shared/prototype.ts'
 import {
@@ -754,6 +754,7 @@ class Store {
       ownerId: c.ownerId,
       shared: viewerId !== undefined ? c.ownerId !== viewerId || undefined : undefined,
       ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}),
+      ...(c.folderId ? { folderId: c.folderId } : {}),
       createdAt: c.createdAt,
       updatedAt: c.updatedAt,
       frameCount: c.frames.length,
@@ -769,14 +770,11 @@ class Store {
    *  canvases are NOT listed — listing them to everyone leaked one user's
    *  work onto every other user's dashboard. They remain reachable by their
    *  unguessable id and claimable there. */
-  listCanvases(userId: string, workspaceIds: readonly string[] = []) {
+  /** The dashboard rows of the canvases `visible` lets this user see (server/access.ts
+   *  `canvasesFor` decides), most recently changed first. */
+  listCanvases(userId: string, visible: (canvas: Canvas) => boolean) {
     return [...this.canvases.values()]
-      .filter(
-        (c) =>
-          c.ownerId === userId ||
-          c.memberIds?.includes(userId) ||
-          (c.workspaceId !== undefined && workspaceIds.includes(c.workspaceId)),
-      )
+      .filter(visible)
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map((c) => this.toMeta(c, userId))
   }
@@ -815,10 +813,11 @@ class Store {
     }
   }
 
-  createCanvas(name: string, ownerId?: string, workspaceId?: string): Canvas {
+  createCanvas(name: string, ownerId?: string, workspaceId?: string, folderId?: string): Canvas {
     const now = Date.now()
     const canvas: Canvas = { id: nanoid(10), name, ownerId, createdAt: now, updatedAt: now, frames: [] }
     if (workspaceId) canvas.workspaceId = workspaceId
+    if (workspaceId && folderId) canvas.folderId = folderId
     requireBoundary('store.createCanvas')
     this.canvases.set(canvas.id, canvas)
     canvas.pages = canvasPages(canvas)
@@ -844,12 +843,13 @@ class Store {
    * the source only. `name` defaults to "<source> copy"; `dropDemo` leaves
    * product-made onboarding frames behind (a gallery copy is the design,
    * not the welcome tour that happened to sit next to it); `workspaceId`
-   * files the copy in a workspace (the caller checks membership). */
+   * files the copy in a workspace and `folderId` in one of its folders (the
+   * caller checks the copier may file there). */
   async duplicateCanvas(
     id: string,
     ownerId: string,
     by: string,
-    options: { name?: string; dropDemo?: boolean; workspaceId?: string } = {},
+    options: { name?: string; dropDemo?: boolean; workspaceId?: string; folderId?: string } = {},
   ): Promise<Canvas | undefined> {
     const source = await this.load(id)
     if (!source) return undefined
@@ -893,6 +893,7 @@ class Store {
       }),
       ...(source.guides?.length ? { guides: source.guides.map((guide) => ({ ...guide })) } : {}),
       ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
+      ...(options.workspaceId && options.folderId ? { folderId: options.folderId } : {}),
       ...(guidelines?.length ? { guidelines } : {}),
       /* same ids: the markers in the copied frames keep pointing at them */
       ...(source.components?.length
@@ -1172,10 +1173,12 @@ class Store {
     const c = this.canvases.get(id)
     if (!c) return undefined
     requireBoundary('store.setWorkspace')
-    this.remember(c, ['workspaceId'])
+    this.remember(c, ['workspaceId', 'folderId'])
     if (workspaceId) c.workspaceId = workspaceId
     else delete c.workspaceId
-    this.saveAccessLater(c, ['workspaceId'])
+    /* folders are a workspace's own: a move lands on the top level */
+    delete c.folderId
+    this.saveAccessLater(c, ['workspaceId', 'folderId'])
     return c
   }
 
@@ -1206,6 +1209,26 @@ class Store {
     return true
   }
 
+  /** File a canvas in a folder of its workspace, or (undefined) on its top
+   *  level. Access checks are the caller's; not a design edit. */
+  setFolder(id: string, folderId: string | undefined): Canvas | undefined {
+    const c = this.canvases.get(id)
+    if (!c?.workspaceId) return undefined
+    requireBoundary('store.setFolder')
+    this.remember(c, ['folderId'])
+    if (folderId) c.folderId = folderId
+    else delete c.folderId
+    this.saveAccessLater(c, ['folderId'])
+    return c
+  }
+
+  /** How many canvases sit directly in a folder. */
+  countFolderCanvases(folderId: string): number {
+    let n = 0
+    for (const c of this.canvases.values()) if (c.folderId === folderId) n++
+    return n
+  }
+
   countWorkspaceCanvases(workspaceId: string): number {
     let n = 0
     for (const c of this.canvases.values()) if (c.workspaceId === workspaceId) n++
@@ -1219,9 +1242,10 @@ class Store {
     for (const c of this.canvases.values()) {
       if (c.workspaceId === workspaceId) {
         requireBoundary('store.detachWorkspace')
-        this.remember(c, ['workspaceId'])
+        this.remember(c, ['workspaceId', 'folderId'])
         delete c.workspaceId
-        this.saveAccessLater(c, ['workspaceId'])
+        delete c.folderId
+        this.saveAccessLater(c, ['workspaceId', 'folderId'])
         moved.push(c.id)
       }
     }
@@ -1277,18 +1301,34 @@ class Store {
     this.saveCanvasLater(c)
   }
 
-  /** Invite a user to collaborate. Idempotent; the owner is never listed. */
-  addMember(canvasId: string, userId: string, addedBy: string): Canvas | undefined {
+  /** Invite a user to collaborate, at `role`. Idempotent; the owner is never
+   *  listed. An invite already there keeps its role: setMemberRole changes it. */
+  addMember(canvasId: string, userId: string, addedBy: string, role: CanvasRole = 'edit'): Canvas | undefined {
     const c = this.canvases.get(canvasId)
     if (!c || c.ownerId === userId) return c
     if (!c.memberIds?.includes(userId)) {
       requireBoundary('store.addMember')
-      this.remember(c, ['memberIds'])
+      this.remember(c, ['memberIds', 'memberRoles'])
       ;(c.memberIds ??= []).push(userId)
+      if (role !== 'edit') c.memberRoles = { ...c.memberRoles, [userId]: role }
       const at = Date.now()
-      afterCommit(() => persist.saveMember(canvasId, userId, addedBy, at))
+      afterCommit(() => persist.saveMember(canvasId, userId, addedBy, at, role))
     }
     return c
+  }
+
+  /** Change what an invited member may do; false when they are not invited. */
+  setMemberRole(canvasId: string, userId: string, role: CanvasRole): boolean {
+    const c = this.canvases.get(canvasId)
+    if (!c?.memberIds?.includes(userId)) return false
+    requireBoundary('store.setMemberRole')
+    this.remember(c, ['memberRoles'])
+    const { [userId]: _was, ...others } = c.memberRoles ?? {}
+    const next = role === 'edit' ? others : { ...others, [userId]: role }
+    if (Object.keys(next).length) c.memberRoles = next
+    else delete c.memberRoles
+    afterCommit(() => persist.saveMemberRole(canvasId, userId, role))
+    return true
   }
 
   removeMember(canvasId: string, userId: string): boolean {
@@ -1296,8 +1336,13 @@ class Store {
     const idx = c?.memberIds?.indexOf(userId) ?? -1
     if (!c || idx === -1) return false
     requireBoundary('store.removeMember')
-    this.remember(c, ['memberIds'])
+    this.remember(c, ['memberIds', 'memberRoles'])
     c.memberIds!.splice(idx, 1)
+    if (c.memberRoles?.[userId]) {
+      const { [userId]: _gone, ...others } = c.memberRoles
+      if (Object.keys(others).length) c.memberRoles = others
+      else delete c.memberRoles
+    }
     afterCommit(() => persist.deleteMember(canvasId, userId))
     return true
   }

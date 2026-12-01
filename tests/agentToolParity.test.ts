@@ -30,6 +30,7 @@ const BY_CONTEXT = [
   'get_feedback', // feedback, cards and comments arrive in the kickoff
   'get_comments',
   'list_canvases', // a resident run is scoped to its canvas
+  'list_folders',
   'create_canvas',
   'get_profile',
   /* repo import cards queued for a person's own MCP agent; the resident runs

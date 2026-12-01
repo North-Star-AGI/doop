@@ -7,7 +7,7 @@ import { copyFramePng } from '../lib/frameExport'
 import { getExportSettings } from '../lib/exportSettings'
 import { deleteFramesTracked } from '../lib/history'
 import { cutFrames, setFramesHidden, setFramesLocked } from '../lib/layerEdits'
-import { canEditOpenCanvas, useStore } from '../lib/store'
+import { canApproveOpenCanvas, canEditOpenCanvas, useStore } from '../lib/store'
 import { setFramesApproval } from '../lib/frameApproval'
 import { useFrameSaves } from '../lib/frameSaves'
 import { MOD_KEY } from '../lib/keys'
@@ -101,6 +101,7 @@ function FrameMenuItems({
   const selectedIds = useStore((s) => s.selectedIds)
   /* a view or comment link keeps the items that only read the frame */
   const readOnly = useStore((s) => !canEditOpenCanvas(s))
+  const approver = useStore(canApproveOpenCanvas)
   const groupIds = selectedIds.includes(frame.id) ? selectedIds : [frame.id]
   const groupSize = groupIds.length
   const pendingSave = useFrameSaves((s) => groupIds.some((id) => !!s.pending[id]))
@@ -210,7 +211,7 @@ function FrameMenuItems({
         <>
           <ContextMenuSeparator />
           <ContextMenuItem
-            disabled={savingApproval || (!allReady && (pendingSave || streaming))}
+            disabled={!approver || savingApproval || (!allReady && (pendingSave || streaming))}
             onSelect={() => void changeApproval()}
           >
             {allReady ? t('stage.moveToDraft') : t('stage.markReadyForDev')}

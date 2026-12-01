@@ -302,8 +302,9 @@ export interface State {
   /** picks a tool the caller's role allows; drawing needs edit, the
    *  Comment tool needs comment — anything else is ignored */
   setTool(tool: Tool): void
-  /** the share link changed under an open canvas: the caller's role now */
-  setRole(role: CanvasRole): void
+  /** the share link, a folder or a setting changed under an open canvas: the
+   *  caller's role now, and whether they may approve frames */
+  setRole(role: CanvasRole, approver: boolean): void
   setPanMode(v: boolean): void
   setFileDragging(v: boolean): void
   setInspectorOpen(v: boolean): void
@@ -873,12 +874,12 @@ export const useStore = create<State>((set, get) => ({
     })
   },
   setTool: (tool) => set((s) => (toolAllowed(tool, roleOf(s)) ? { tool } : {})),
-  setRole: (role) =>
+  setRole: (role, approver) =>
     set((s) => {
       if (!s.canvas) return {}
       const demoted = !roleAllows(role, 'edit')
       return {
-        canvas: { ...s.canvas, role },
+        canvas: { ...s.canvas, role, approver },
         tool: toolAllowed(s.tool, role) ? s.tool : 'select',
         /* an open Design panel or Inspector would keep offering edits */
         ...(demoted ? { inspectorOpen: false, elementPanelOpen: false } : {}),
@@ -1053,6 +1054,12 @@ export function canEditOpenCanvas(s: Pick<State, 'canvas'>): boolean {
 /** May the caller comment on the open canvas? */
 export function canCommentOpenCanvas(s: Pick<State, 'canvas'>): boolean {
   return roleAllows(roleOf(s), 'comment')
+}
+
+/** May the caller mark the open canvas's frames approved? Editors may, unless
+ *  the workspace keeps approval to approvers (server/access.ts canApproveCanvas). */
+export function canApproveOpenCanvas(s: Pick<State, 'canvas'>): boolean {
+  return canEditOpenCanvas(s) && s.canvas?.approver !== false
 }
 
 /** Select, Hand and the Comment tool for commenters; every tool for editors. */

@@ -27,6 +27,7 @@ vi.mock('../server/resident.ts', () => ({ onFeedback: () => {} }))
 vi.mock('../server/mailer.ts', () => ({ mailerConfigured: true, sendMail: mocks.sendMail }))
 vi.mock('../server/notificationPrefs.ts', () => ({ mailableForComments: mocks.mailable }))
 vi.mock('../server/workspaces.ts', () => ({
+  getWorkspace: (id: string) => ({ id, approvals: 'editors' }),
   workspaceMemberIds: mocks.workspaceMembers,
   isWorkspaceMember: (id: string, userId: string) => mocks.workspaceMembers(id).includes(userId),
   hasRole: () => false,
@@ -70,7 +71,8 @@ let unsubscribe = () => {}
 beforeEach(async () => {
   vi.useFakeTimers()
   vi.clearAllMocks()
-  mocks.workspaceMembers.mockReturnValue(['carol'])
+  /* the canvas's maker is a member too: inside a workspace, that is what lets them in */
+  mocks.workspaceMembers.mockReturnValue(['alice', 'carol'])
   actions.wire(
     () => {},
     () => {},
@@ -334,5 +336,16 @@ describe('recipientsFor', () => {
     const lonely: Canvas = { ...CANVAS, memberIds: [], workspaceId: undefined }
     const root = await comment('Note to self', 'alice')
     expect(notify.recipientsFor(lonely, root, 'user')).toEqual([])
+  })
+
+  it('leaves out the workspace a folder hides the canvas from, whatever its share link', async () => {
+    /* a folder no workspace member is given: it stands in for a private one, which
+       admits nobody here (the workspace mock has no admins, nor any grants) */
+    const hidden: Canvas = { ...CANVAS, folderId: 'board', linkAccess: 'view' }
+    const root = await comment('The numbers', 'dave') // a share-link visitor
+    /* bob is invited to the canvas itself; alice and carol only reach it through its workspace */
+    expect(notify.recipientsFor(hidden, root, 'user')).toEqual(['bob'])
+    /* the visitor still hears of replies to their thread while the link lets them in */
+    expect(notify.recipientsFor(hidden, root, 'agent')).toEqual(['bob', 'dave'])
   })
 })

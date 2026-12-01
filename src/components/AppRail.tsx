@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
 import type { CanvasMeta, WorkspaceSummary } from '../../shared/types'
+import type { FolderSummary } from '../../shared/folders'
 import { api } from '../lib/api'
 import { authClient } from '../lib/auth'
 import { navigate } from '../lib/navigate'
@@ -26,9 +27,11 @@ import {
   BuildingIcon,
   CirclePlusIcon,
   CreditCardIcon,
+  FolderIcon,
   FolderPlusIcon,
   GearIcon,
   GridIcon,
+  GroupIcon,
   LockIcon,
   PanelCollapseIcon,
   PanelExpandIcon,
@@ -66,19 +69,40 @@ import {
  * brand row (DashBrand) opens it, and any row that leads somewhere closes it.
  */
 
-/** which row is lit: a home scope, a workspace, or one of the other pages */
-export type RailActive =
-  'all' | 'mine' | 'shared' | 'automations' | 'integrations' | 'community' | `ws:${string}` | null
+/** A Home scope: everything, the person's own, what is shared with them, or one
+ *  workspace (`ws:<id>`) or one of its folders (`ws:<id>/<folderId>`). */
+export type HomeScope = 'all' | 'mine' | 'shared' | `ws:${string}`
+
+/** which row is lit: a home scope, a workspace or folder, or one of the other pages */
+export type RailActive = HomeScope | 'automations' | 'integrations' | 'community' | null
+
+/** The workspace a scope is in, and the folder, when it names one. */
+export function scopeParts(scope: RailActive): { workspaceId?: string; folderId?: string } {
+  if (!scope?.startsWith('ws:')) return {}
+  const [workspaceId, folderId] = scope.slice(3).split('/')
+  return { workspaceId, ...(folderId ? { folderId } : {}) }
+}
 
 /** the Workspace page's panes, in the order the rail lists them */
-export type WorkspacePane = 'members' | 'fonts' | 'agents' | 'libraries' | 'billing' | 'general'
+export type WorkspacePane = 'members' | 'groups' | 'fonts' | 'agents' | 'libraries' | 'billing' | 'general'
 
-const WORKSPACE_PANES: readonly WorkspacePane[] = ['members', 'fonts', 'agents', 'libraries', 'billing', 'general']
+const WORKSPACE_PANES: readonly WorkspacePane[] = [
+  'members',
+  'groups',
+  'fonts',
+  'agents',
+  'libraries',
+  'billing',
+  'general',
+]
 
-/** the panes a workspace role may open: billing and settings are for its owner and admins */
+/** the panes a workspace role may open: groups, billing and settings are for its owner and admins */
 export function workspacePanesFor(role: WorkspaceSummary['role'] | undefined): WorkspacePane[] {
-  return WORKSPACE_PANES.filter((p) => role !== 'member' || (p !== 'billing' && p !== 'general'))
+  return WORKSPACE_PANES.filter((p) => role !== 'member' || (p !== 'billing' && p !== 'general' && p !== 'groups'))
 }
+
+/* the open workspace's folders the last rail drew: a remount starts from them */
+const lastFolders = new Map<string, FolderSummary[]>()
 
 /** an agent that worked this recently is treated as still at the desk */
 const LIVE_WINDOW = 5 * 60 * 1000
@@ -103,6 +127,7 @@ export function AppRail({
   active,
   canvases,
   workspaces,
+  folders,
   onScope,
   onCreateWorkspace,
   workspacePane,
@@ -115,8 +140,10 @@ export function AppRail({
    *  (undefined); null while the page is still loading its own, which shows the last lists drawn */
   canvases?: CanvasMeta[] | null
   workspaces?: WorkspaceSummary[] | null
+  /** the open workspace's folders, when the page has them (Home); fetched here otherwise */
+  folders?: FolderSummary[] | null
   /** Home filters in place; any other page goes home with the scope in the URL */
-  onScope?: (scope: 'all' | 'mine' | 'shared' | `ws:${string}`) => void
+  onScope?: (scope: HomeScope) => void
   onCreateWorkspace?: () => void
   /** the pane the Workspace page shows; unset elsewhere, where the workspace's canvases are in view */
   workspacePane?: WorkspacePane
@@ -209,7 +236,7 @@ export function AppRail({
     navigate(path)
   }
 
-  function scope(next: 'all' | 'mine' | 'shared' | `ws:${string}`) {
+  function scope(next: HomeScope) {
     setDrawer(false)
     if (onScope) onScope(next)
     else navigate(next === 'all' ? '/' : `/?scope=${encodeURIComponent(next)}`)
@@ -228,10 +255,41 @@ export function AppRail({
   }
 
   /* the workspace in view, which opens its rows under its own */
-  const openWorkspace = active?.startsWith('ws:') ? active.slice(3) : null
+  const { workspaceId: openWorkspace = null, folderId: activeFolder } = scopeParts(active)
+  const [fetchedFolders, setFetchedFolders] = useState<FolderSummary[] | null>(() =>
+    openWorkspace ? (lastFolders.get(openWorkspace) ?? null) : null,
+  )
+  useEffect(() => {
+    if (folders !== undefined || !openWorkspace) return
+    let live = true
+    api
+      .listFolders(openWorkspace)
+      .then((res) => {
+        lastFolders.set(openWorkspace, res.folders)
+        if (live) setFetchedFolders(res.folders)
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [folders, openWorkspace])
+  const openFolders = useMemo(() => folders ?? fetchedFolders ?? [], [folders, fetchedFolders])
+  useEffect(() => {
+    if (openWorkspace && folders) lastFolders.set(openWorkspace, folders)
+  }, [openWorkspace, folders])
+  /* the top-level folder the folder in view sits under, lit in the rail */
+  const activeTop = useMemo(() => {
+    let folder = openFolders.find((f) => f.id === activeFolder)
+    for (let hops = 0; folder?.parentId && hops < 12; hops++) {
+      const parent = folder.parentId
+      folder = openFolders.find((f) => f.id === parent)
+    }
+    return folder?.id
+  }, [openFolders, activeFolder])
 
   const paneRows = {
     members: { label: t('rail.workspacePeople'), icon: <UsersIcon size="rail" /> },
+    groups: { label: t('rail.workspaceGroups'), icon: <GroupIcon size="rail" /> },
     fonts: { label: t('rail.workspaceFonts'), icon: <TextIcon size="rail" /> },
     agents: { label: t('rail.workspaceAgents'), icon: <BotIcon size="rail" /> },
     libraries: { label: t('rail.workspaceLibraries'), icon: <BookOpenIcon size="rail" /> },
@@ -315,7 +373,7 @@ export function AppRail({
         <div key={w.id} className="contents">
           <IconButton
             aria-label={w.name}
-            on={active === `ws:${w.id}` && !workspacePane}
+            on={openWorkspace === w.id && !workspacePane}
             onClick={() => scope(`ws:${w.id}`)}
           >
             <BuildingIcon size="rail" />
@@ -463,11 +521,29 @@ export function AppRail({
                   <DashNavItem
                     density="rail"
                     icon={<GridIcon size="rail" />}
-                    active={!workspacePane}
+                    active={!workspacePane && !activeFolder}
                     onClick={() => scope(`ws:${w.id}`)}
                   >
                     {t('rail.workspaceCanvases')}
                   </DashNavItem>
+                  {openFolders
+                    .filter((f) => !f.parentId)
+                    .map((f) => (
+                      <DashNavItem
+                        key={f.id}
+                        density="rail"
+                        icon={<FolderIcon size="rail" />}
+                        active={!workspacePane && activeTop === f.id}
+                        trailing={
+                          f.access === 'none' ? (
+                            <LockIcon width={12} height={12} className="text-ink-faint" aria-hidden />
+                          ) : undefined
+                        }
+                        onClick={() => scope(`ws:${w.id}/${f.id}`)}
+                      >
+                        {f.name}
+                      </DashNavItem>
+                    ))}
                   {workspacePanesFor(w.role).map((p) => (
                     <DashNavItem
                       key={p}
