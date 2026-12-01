@@ -611,6 +611,7 @@ export const api = {
   getCanvas: (id: string) => req<ClientCanvas>(`/api/canvases/${id}`),
   deleteCanvas: (id: string) => req(`/api/canvases/${id}`, { method: 'DELETE' }),
   homeActivity: () => req<HomeActivity[]>('/api/home/activity'),
+  canvasActivity: (canvasId: string) => req<ActivityItem[]>(`/api/canvases/${canvasId}/activity`),
   createCanvas: (name: string, workspaceId?: string) =>
     req<ClientCanvas>('/api/canvases', { method: 'POST', body: JSON.stringify({ name, workspaceId }) }),
   /* file a canvas in a workspace, or back in its owner's personal space (null) */

@@ -124,7 +124,6 @@ describe('a harness run that does not succeed', () => {
       tasks: new Map([[CANVAS, [card]]]),
       feedback: new Map(),
       comments: new Map(),
-      activity: new Map(),
       decisions: new Map(),
       proposals: new Map(),
     })

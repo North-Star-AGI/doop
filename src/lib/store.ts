@@ -5,6 +5,7 @@ import { sortByStack } from '../../shared/frameStack'
 import { sourceOf, type SharedComponent } from '../../shared/frameCompose'
 import type { DesignToken } from '../../shared/designTokens'
 import type { AgentRole } from '../../shared/agents'
+import { ACTIVITY_SHOWN } from '../../shared/types'
 import type {
   ActivityItem,
   AgentTask,
@@ -56,6 +57,10 @@ export interface State {
    *  everything that reads the roster (every FrameView among them). */
   peerViewports: Record<string, PeerViewport>
   activity: ActivityItem[]
+  /** the Activity tab has read the canvas's lines since the room last joined */
+  activityRead: boolean
+  /** counts the room's joins: a read answered for an earlier one is dropped */
+  activityJoin: number
   /** agent task history (newest first) — every set_status becomes a task */
   tasks: AgentTask[]
   /** human feedback on tasks (newest first) */
@@ -229,7 +234,10 @@ export interface State {
   /** camera write that keeps the follow alive — only the follow loop uses it */
   setViewportFollowing(v: Viewport): void
   setStatus(clientId: string, status: string | null): void
-  setActivity(items: ActivityItem[]): void
+  /** the room (re)joined: the Activity tab reads the canvas's lines again when shown */
+  resetActivity(): void
+  /** the lines the Activity tab read during join `join`, joined to those the room sent meanwhile */
+  takeActivity(items: ActivityItem[], join: number): void
   pushActivity(item: ActivityItem): void
   setTasks(tasks: AgentTask[]): void
   upsertTask(task: AgentTask): void
@@ -405,6 +413,8 @@ export const useStore = create<State>((set, get) => ({
   cursors: {},
   peerViewports: {},
   activity: [],
+  activityRead: false,
+  activityJoin: 0,
   tasks: [],
   feedback: [],
   comments: [],
@@ -625,9 +635,19 @@ export const useStore = create<State>((set, get) => ({
       if (!p) return {}
       return { presences: { ...s.presences, [clientId]: { ...p, status: status ?? undefined } } }
     }),
-  setActivity: (activity) => set({ activity }),
+  resetActivity: () => set((s) => ({ activity: [], activityRead: false, activityJoin: s.activityJoin + 1 })),
+  takeActivity: (items, join) =>
+    set((s) => {
+      /* asked before the room joined again: lines sent while it was away may be missing */
+      if (join !== s.activityJoin) return {}
+      const known = new Set(s.activity.map((a) => a.id))
+      const joined = [...s.activity, ...items.filter((a) => !known.has(a.id))].sort((a, b) => b.at - a.at)
+      return { activity: joined.slice(0, ACTIVITY_SHOWN), activityRead: true }
+    }),
   pushActivity: (item) =>
-    set((s) => (s.activity.some((a) => a.id === item.id) ? {} : { activity: [item, ...s.activity].slice(0, 100) })),
+    set((s) =>
+      s.activity.some((a) => a.id === item.id) ? {} : { activity: [item, ...s.activity].slice(0, ACTIVITY_SHOWN) },
+    ),
   setTasks: (tasks) => set({ tasks }),
   upsertTask: (task) =>
     set((s) => {

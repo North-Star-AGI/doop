@@ -811,7 +811,8 @@ export const activity = pgTable(
     frameId: text('frame_id'),
     at: bigint('at', { mode: 'number' }).notNull(),
   },
-  (t) => [index('activity_canvas_idx').on(t.canvasId)],
+  /* a canvas's newest lines are read in order, never all of them (persist.readActivity) */
+  (t) => [index('activity_canvas_at_idx').on(t.canvasId, t.at)],
 )
 
 /* free-tier metering: how many resident-team tasks each user has initiated */

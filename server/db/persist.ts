@@ -1486,6 +1486,70 @@ async function writeComment(c: ElementComment): Promise<void> {
     })
 }
 
+/* Activity lines are never held in memory: each is written here and sent to the canvas's room
+   as it happens, and read back from the table when something shows them (the Activity tab, the
+   home feed). */
+
+function activityItem(row: typeof t.activity.$inferSelect): ActivityItem {
+  return {
+    id: row.id,
+    actorName: row.actorName,
+    actorKind: row.actorKind as ActivityItem['actorKind'],
+    actorColor: row.actorColor,
+    message: row.message,
+    ...(row.frameId != null ? { frameId: row.frameId } : {}),
+    at: row.at,
+  }
+}
+
+/** A canvas's newest activity lines, newest first: with the lines still on their way to the
+ *  table, so a reader who joined after one was sent to the room still gets it. */
+export async function readActivity(canvasId: string, limit: number): Promise<ActivityItem[]> {
+  await pendingRowWrites(canvasId, t.activity)
+  const rows = await db
+    .select()
+    .from(t.activity)
+    .where(eq(t.activity.canvasId, canvasId))
+    .orderBy(desc(t.activity.at))
+    .limit(limit)
+  return rows.map(activityItem)
+}
+
+/** The newest activity lines across these canvases, newest first, each with its canvas. */
+export async function readRecentActivity(
+  canvasIds: readonly string[],
+  limit: number,
+): Promise<(ActivityItem & { canvasId: string })[]> {
+  if (!canvasIds.length) return []
+  /* each canvas's newest few through (canvas_id, at), then the newest of those: never every row */
+  const result = await db.execute(sql`
+    select a.id, a.canvas_id, a.actor_name, a.actor_kind, a.actor_color, a.message, a.frame_id, a.at
+    from canvases c
+    cross join lateral (
+      select * from activity where activity.canvas_id = c.id order by activity.at desc limit ${limit}
+    ) a
+    where c.id in (${sql.join(
+      canvasIds.map((id) => sql`${id}`),
+      sql`, `,
+    )})
+    order by a.at desc
+    limit ${limit}`)
+  const rows = (result as unknown as { rows: Record<string, unknown>[] }).rows
+  return rows.map((row) => ({
+    ...activityItem({
+      id: String(row.id),
+      canvasId: String(row.canvas_id),
+      actorName: String(row.actor_name),
+      actorKind: String(row.actor_kind),
+      actorColor: String(row.actor_color),
+      message: String(row.message),
+      frameId: row.frame_id == null ? null : String(row.frame_id),
+      at: Number(row.at),
+    }),
+    canvasId: String(row.canvas_id),
+  }))
+}
+
 export function saveActivity(canvasId: string, item: ActivityItem) {
   queueRowWrite(t.activity, item.id, canvasId, () =>
     db
@@ -1582,7 +1646,6 @@ export interface Hydrated {
   /** comment id -> the positional CSS path an element comment was anchored
    *  by before element ids; `backfillElementIds` turns each into a stamp */
   legacyCommentSelectors: Map<string, string>
-  activity: Map<string, ActivityItem[]>
   decisions: Map<string, DesignDecision[]>
   proposals: Map<string, MemoryProposal[]>
 }
@@ -1599,7 +1662,6 @@ export async function hydrate(): Promise<Hydrated> {
     taskRows,
     feedbackRows,
     commentRows,
-    activityRows,
     guidelineRows,
     componentRows,
     tokenRows,
@@ -1615,7 +1677,6 @@ export async function hydrate(): Promise<Hydrated> {
     db.select().from(t.tasks).orderBy(desc(t.tasks.startedAt)),
     db.select().from(t.feedback).orderBy(desc(t.feedback.at)),
     db.select().from(t.comments).orderBy(desc(t.comments.at)),
-    db.select().from(t.activity).orderBy(desc(t.activity.at)),
     db.select().from(t.guidelines).orderBy(t.guidelines.name),
     db.select(componentColumns).from(t.components).orderBy(t.components.name),
     db.select().from(t.designTokens).orderBy(t.designTokens.order, t.designTokens.name),
@@ -1857,22 +1918,6 @@ export async function hydrate(): Promise<Hydrated> {
     comments.set(row.canvasId, list)
   }
 
-  const activity = new Map<string, ActivityItem[]>()
-  for (const row of activityRows) {
-    const list = activity.get(row.canvasId) ?? []
-    if (list.length >= LOG_CAP) continue
-    list.push({
-      id: row.id,
-      actorName: row.actorName,
-      actorKind: row.actorKind as ActivityItem['actorKind'],
-      actorColor: row.actorColor,
-      message: row.message,
-      frameId: row.frameId ?? undefined,
-      at: row.at,
-    })
-    activity.set(row.canvasId, list)
-  }
-
   const decisions = new Map<string, DesignDecision[]>()
   for (const row of decisionRows) {
     const list = decisions.get(row.canvasId) ?? []
@@ -1910,7 +1955,7 @@ export async function hydrate(): Promise<Hydrated> {
     proposals.set(row.canvasId, list)
   }
 
-  return { canvases, tasks, feedback, comments, legacyCommentSelectors, activity, decisions, proposals }
+  return { canvases, tasks, feedback, comments, legacyCommentSelectors, decisions, proposals }
 }
 
 /** One-time import of the pre-DB data/store.json so existing canvases survive. */

@@ -223,21 +223,17 @@ function dropKey<K, V>(map: Map<K, V>, key: K) {
   })
 }
 
-const activityLog = new Map<string, ActivityItem[]>() // canvasId -> items (newest first)
-
 /** Fill the log maps from the database at boot. */
 export function hydrateLogs(data: {
   tasks: Map<string, AgentTask[]>
   feedback: Map<string, TaskFeedback[]>
   comments: Map<string, ElementComment[]>
-  activity: Map<string, ActivityItem[]>
   decisions: Map<string, DesignDecision[]>
   proposals: Map<string, MemoryProposal[]>
 }) {
   for (const [canvasId, list] of data.tasks) taskLog.set(canvasId, list)
   for (const [canvasId, list] of data.feedback) feedbackLog.set(canvasId, list)
   for (const [canvasId, list] of data.comments) commentLog.set(canvasId, list)
-  for (const [canvasId, list] of data.activity) activityLog.set(canvasId, list)
   for (const [canvasId, list] of data.decisions) decisionLog.set(canvasId, list)
   for (const [canvasId, list] of data.proposals) proposalLog.set(canvasId, list)
   failInterruptedWork()
@@ -283,10 +279,8 @@ function failInterruptedWork() {
   }
 }
 
-export function getActivity(canvasId: string): ActivityItem[] {
-  return activityLog.get(canvasId) ?? []
-}
-
+/** One line of a canvas's activity: stored, and sent to its room, once the operation commits.
+ *  Nothing keeps it in memory: what is shown later is read back (`persist.readActivity`). */
 function logActivity(canvasId: string, actor: Actor, message: string, frameId?: string) {
   const item: ActivityItem = {
     id: nanoid(8),
@@ -297,7 +291,6 @@ function logActivity(canvasId: string, actor: Actor, message: string, frameId?: 
     frameId,
     at: Date.now(),
   }
-  prepend(activityLog, canvasId, item)
   stored.saveActivity(canvasId, item)
   broadcast(canvasId, { type: 'activity', item })
 }
@@ -3239,7 +3232,6 @@ export const deleteCanvas = atomic(function deleteCanvas(canvasId: string): bool
   dropKey(taskLog, canvasId)
   dropKey(feedbackLog, canvasId)
   dropKey(commentLog, canvasId)
-  dropKey(activityLog, canvasId)
   dropKey(decisionLog, canvasId)
   dropKey(proposalLog, canvasId)
   return true

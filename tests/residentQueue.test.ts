@@ -73,7 +73,6 @@ function seed(opts: { tasks?: AgentTask[]; feedback?: TaskFeedback[]; comments?:
     tasks: new Map([[CANVAS, opts.tasks ?? []]]),
     feedback: new Map([[CANVAS, opts.feedback ?? []]]),
     comments: new Map([[CANVAS, opts.comments ?? []]]),
-    activity: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })

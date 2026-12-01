@@ -103,7 +103,6 @@ beforeEach(() => {
         ],
       ],
     ]),
-    activity: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })

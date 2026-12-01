@@ -50,7 +50,6 @@ it('keeps a handed-back request out of the agent queue after a reload', async ()
     tasks: new Map(),
     feedback: new Map(),
     comments: new Map([[CANVAS, [request]]]),
-    activity: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })
@@ -65,7 +64,6 @@ it('keeps a handed-back request out of the agent queue after a reload', async ()
     tasks: new Map(),
     feedback: new Map(),
     comments,
-    activity: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })

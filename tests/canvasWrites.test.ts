@@ -1,3 +1,4 @@
+import { activityOf, saveActivity } from './support/activityLog.ts'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { FrameRunner } from '../server/propagation.ts'
 import type { Actor, Frame, ServerMessage } from '../shared/types'
@@ -6,7 +7,7 @@ import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 /* persistence is not under test: what the entry does with an operation is */
 vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
-  saveActivity: () => {},
+  saveActivity: (...args: Parameters<typeof saveActivity>) => saveActivity(...args),
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},
@@ -1221,7 +1222,7 @@ describe('the background queue through the canvas write entry', () => {
     expect(kept).toHaveLength(1)
     expect(updatedFrames()).not.toContain(kept[0]!.id)
     expect(updatedFrames()).toHaveLength(2)
-    const line = actions.getActivity(canvasId).find((item) => item.message.startsWith('detached'))
+    const line = activityOf(canvasId).find((item) => item.message.startsWith('detached'))
     expect(line?.message).toContain('detached 2 instances')
   })
 

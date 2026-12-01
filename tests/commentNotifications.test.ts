@@ -77,7 +77,6 @@ beforeEach(() => {
     tasks: new Map(),
     feedback: new Map(),
     comments: new Map([[CANVAS.id, []]]),
-    activity: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })

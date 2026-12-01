@@ -165,7 +165,6 @@ describe('openFeedbackFor', () => {
       tasks: empty,
       feedback: new Map([['c-open', [entry]]]),
       comments: empty,
-      activity: empty,
       decisions: empty,
       proposals: empty,
     })

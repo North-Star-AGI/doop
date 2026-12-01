@@ -233,7 +233,6 @@ async function runCard(model: unknown): Promise<AgentTask> {
     tasks: new Map([[canvasId, [card]]]),
     feedback: new Map(),
     comments: new Map(),
-    activity: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })

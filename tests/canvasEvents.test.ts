@@ -60,7 +60,6 @@ beforeEach(() => {
     tasks: new Map([[CANVAS, [card()]]]),
     feedback: new Map(),
     comments: new Map([[CANVAS, []]]),
-    activity: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })
@@ -112,7 +111,6 @@ describe('what is an event', () => {
       tasks: new Map([[CANVAS, [card()]]]),
       feedback: new Map(),
       comments: new Map(),
-      activity: new Map(),
       decisions: new Map(),
       proposals: new Map(),
     })

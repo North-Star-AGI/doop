@@ -232,7 +232,7 @@ function memory(canvas: Canvas) {
     components: canvas.components ?? [],
     pages: canvasPages(canvas),
     tokens: canvas.tokens ?? [],
-    activity: actions.getActivity(canvas.id).map((item) => item.id),
+    activity: [...(db.activity.get(canvas.id) ?? [])],
     tasks: actions.getTasks(canvas.id).map((task) => JSON.stringify(task)),
     streaming: canvas.frames.filter((frame) => actions.isFrameStreaming(frame.id)).map((frame) => frame.id),
     published: publishedOn(canvas.id).map((entry) => `${entry.id}:${entry.rev}`),
@@ -279,7 +279,7 @@ function storedFrom(canvas: Canvas): ReturnType<typeof stored> {
     ),
     components: sorted((canvas.components ?? []).map((def) => JSON.stringify(def))),
     pages: JSON.stringify(canvas.pages ?? null),
-    activity: actions.getActivity(canvas.id).map((item) => item.id),
+    activity: [...(db.activity.get(canvas.id) ?? [])],
     published: sorted(publishedOn(canvas.id).map((entry) => `${entry.id}:${entry.rev}`)),
     tasks: sorted(actions.getTasks(canvas.id).map((task) => JSON.stringify(task))),
     tokens: sorted((canvas.tokens ?? []).map((token) => JSON.stringify(token))),
@@ -302,7 +302,7 @@ function viewing(canvas: Canvas): Viewed {
     frames: Object.fromEntries(canvas.frames.map((frame) => [frame.id, frame.html])),
     components: Object.fromEntries((canvas.components ?? []).map((def) => [def.id, componentKey(def)])),
     pages: JSON.stringify(canvasPages(canvas)),
-    activity: actions.getActivity(canvas.id).map((item) => item.id),
+    activity: [...(db.activity.get(canvas.id) ?? [])],
   }
 }
 
@@ -802,15 +802,14 @@ describe('what the write boundary closed', () => {
     expect(refusals).toBeGreaterThan(0)
   })
 
-  it('a refused write leaves no line in the activity feed, in memory or stored', async () => {
+  it('a refused write leaves no line in the activity feed', async () => {
     ownClock()
     let refusals = 0
     for (let at = 1; at <= 12; at++) {
       const { before, refused } = await attempt('update_component: markup, css and props', at)
       if (!refused) continue
       refusals += 1
-      const [{ canvas, memory: was, stored: rows }] = before as [(typeof before)[number]]
-      expect(actions.getActivity(canvas.id).map((item) => item.id)).toEqual(was.activity)
+      const [{ canvas, stored: rows }] = before as [(typeof before)[number]]
       expect(db.activity.get(canvas.id) ?? []).toEqual(rows.activity)
     }
     expect(refusals).toBeGreaterThan(0)

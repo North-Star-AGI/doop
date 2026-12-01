@@ -223,6 +223,18 @@ export async function scenarios(server: Server, env: Record<string, string>, see
     if (!res.ok) throw new Error(`revisions of ${probe}: ${res.status}`)
     await res.arrayBuffer()
   })
+  await row('home activity', QUICK_ROUNDS, async () => {
+    const res = await person.get('/api/home/activity')
+    if (!res.ok) throw new Error(`home activity: ${res.status}`)
+    await res.arrayBuffer()
+  })
+  /* the Activity tab as it opens: a canvas's newest lines, read from the table */
+  await row('activity tab', QUICK_ROUNDS, async (i) => {
+    const probe = seed.probes[(i + seed.probes.length) % seed.probes.length]!
+    const res = await person.get(`/api/canvases/${probe}/activity`)
+    if (!res.ok) throw new Error(`activity of ${probe}: ${res.status}`)
+    await res.arrayBuffer()
+  })
 
   const end = await memory(env)
   rows.push({ name: 'heap at the end', unit: 'MB', values: [end.heap] })

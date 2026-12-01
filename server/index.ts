@@ -149,7 +149,7 @@ import type { AgentScope } from '../shared/customAgents.ts'
 import type { CanvasSkills } from '../shared/skills.ts'
 import { skillsRouter } from './skillRoutes.ts'
 import { activeAgentTasks } from '../shared/agentActivity.ts'
-import { colorFor, type GithubImportRunner } from '../shared/types.ts'
+import { ACTIVITY_SHOWN, colorFor, type GithubImportRunner } from '../shared/types.ts'
 import { agentKeyOf } from '../shared/agentIdentity.ts'
 import { readConnections } from './agentDefaults.ts'
 import { localAgentRuns } from './localAgentRuns.ts'
@@ -1339,7 +1339,7 @@ function loadFirst(target: (req: express.Request) => LoadTarget | undefined): ex
 
 /** Canvas routes that read no frame HTML: the canvas is not loaded for them. */
 const HTML_FREE_CANVAS_ROUTES: readonly [method: string, path: RegExp][] = [
-  ['GET', /^\/(agents|fonts|members|component-libraries|components\/[^/]+\/revisions)$/],
+  ['GET', /^\/(activity|agents|fonts|members|component-libraries|components\/[^/]+\/revisions)$/],
   ['PUT', /^\/(thumbnail|guides\/[^/]+|pages\/[^/]+\/(background|flow-start))$/],
   ['DELETE', /^\/guides\/[^/]+$/],
   /* a canvas comment is pinned to a page point; a copy reads its own page (store.duplicatePage) */
@@ -1903,16 +1903,18 @@ app.post('/api/canvases/:id/claim', (req, res) => {
 })
 
 /* recent activity across all of the user's canvases, for the home dashboard */
-app.get('/api/home/activity', (req, res) => {
-  const canvases = workspaces.canvasesFor(req.user!.id)
-  const items = canvases.flatMap((c) =>
-    actions
-      .getActivity(c.id)
-      .slice(0, 20)
-      .map((a) => ({ ...a, canvasId: c.id, canvasName: c.name })),
-  )
-  items.sort((a, b) => b.at - a.at)
-  res.json(items.slice(0, 14))
+app.get('/api/home/activity', async (req, res) => {
+  const names = new Map(workspaces.canvasesFor(req.user!.id).map((c) => [c.id, c.name]))
+  const items = await persist.readRecentActivity([...names.keys()], 14)
+  res.json(items.map((item) => ({ ...item, canvasName: names.get(item.canvasId) ?? '' })))
+})
+
+/* a canvas's newest activity lines, for its Activity tab: read from the table when shown, the
+   lines that follow reach the room as they happen */
+app.get('/api/canvases/:id/activity', async (req, res) => {
+  const canvas = requireCanvas(req, res, req.params.id, 'view')
+  if (!canvas) return
+  res.json(await persist.readActivity(canvas.id, ACTIVITY_SHOWN))
 })
 
 app.delete('/api/canvases/:id', (req, res) => {
@@ -4180,7 +4182,9 @@ wss.on('connection', (ws, upgradeReq) => {
         canvas: { ...opened.canvas, role, landingPageId: landingPageOf(canvas), team: teamOfCanvas(canvas) },
         loadedPageIds: opened.loadedPageIds,
         presences: [...others, ...agents],
-        activity: actions.getActivity(msg.canvasId),
+        /* read when the Activity tab opens (GET /api/canvases/:id/activity); empty for a browser
+           from before that, which shows the lines from here on */
+        activity: [],
         tasks: actions.getTasks(msg.canvasId),
         feedback: actions.getFeedback(msg.canvasId),
         comments: actions.getComments(msg.canvasId),

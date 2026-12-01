@@ -519,7 +519,24 @@ function TaskMark({ task }: { task: AgentTask }) {
 
 function ActivityList() {
   const activity = useStore((s) => s.activity)
+  const read = useStore((s) => s.activityRead)
+  const canvasId = useStore((s) => s.canvas?.id)
   const t = useT()
+  /* the server keeps no lines in memory: they are read when the tab is shown, once per join */
+  useEffect(() => {
+    if (!canvasId || read) return
+    let current = true
+    const join = useStore.getState().activityJoin
+    api
+      .canvasActivity(canvasId)
+      .then((items) => {
+        if (current) useStore.getState().takeActivity(items, join)
+      })
+      .catch(() => {})
+    return () => {
+      current = false
+    }
+  }, [canvasId, read])
   return (
     <PanelBody className="py-2">
       {activity.length === 0 && <div className={emptyNote}>{t('panels.activityEmpty')}</div>}

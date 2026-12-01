@@ -28,8 +28,14 @@ const NEW_TABLES = [
 
 /* What the migrations after 0067 made. Taking 0067 back takes them back too (the server
    applies every migration newer than the journal's last row), so each must be undone here:
-   a migration added after 0067 that creates a table lists it. */
+   a migration added after 0067 that creates a table lists it, and any other statement of one
+   is taken back by `LATER_UNDO`. */
 const LATER_TABLES = ['cli_agent_preferences']
+/* 0069 swapped the activity index for one on (canvas_id, at) */
+const LATER_UNDO = [
+  'DROP INDEX "activity_canvas_at_idx"',
+  'CREATE INDEX "activity_canvas_idx" ON "activity" USING btree ("canvas_id")',
+]
 
 const HOUR = 60 * 60 * 1000
 const DAY = 24 * HOUR
@@ -53,6 +59,7 @@ beforeAll(async () => {
   const pg = new PGlite(path.join(first.dataDir, 'data', 'pg'))
   try {
     for (const table of [...NEW_TABLES, ...LATER_TABLES]) await pg.exec(`DROP TABLE "${table}" CASCADE`)
+    for (const statement of LATER_UNDO) await pg.exec(statement)
     await pg.query('DELETE FROM drizzle.__drizzle_migrations WHERE created_at >= $1', [OAUTH_PROVIDER_MIGRATION.when])
     const application = `INSERT INTO oauth_application (id, name, client_id, client_secret, redirect_urls, type, user_id) VALUES ($1, $2, $3, $4, $5, $6, $7)`
     await pg.query(application, [

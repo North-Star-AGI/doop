@@ -1,3 +1,4 @@
+import { activityOf, saveActivity } from './support/activityLog.ts'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -19,7 +20,7 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
-  saveActivity: () => {},
+  saveActivity: (...args: Parameters<typeof saveActivity>) => saveActivity(...args),
   saveDecision: () => {},
   saveProposal: () => {},
 }))
@@ -462,7 +463,6 @@ describe('MCP comment write tools over real action state', () => {
       tasks: new Map(),
       feedback: new Map(),
       comments: new Map([[CANVAS.id, []]]),
-      activity: new Map([[CANVAS.id, []]]),
       decisions: new Map([[CANVAS.id, []]]),
       proposals: new Map(),
     })
@@ -491,7 +491,7 @@ describe('MCP comment write tools over real action state', () => {
       expect(comments).toHaveLength(2)
       expect(comments[0]).toMatchObject({ from: 'Claude', parentId: root.id })
 
-      const newest = actions.getActivity(CANVAS.id)[0]!
+      const newest = activityOf(CANVAS.id)[0]!
       expect(newest).toMatchObject({ actorName: 'Claude', actorKind: 'agent' })
       expect(newest.message).toContain('replied to a comment')
     } finally {

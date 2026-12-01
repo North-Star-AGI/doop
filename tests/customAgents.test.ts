@@ -172,7 +172,6 @@ describe('work addressed to an agent the canvas no longer has', () => {
       tasks: new Map(),
       feedback: new Map([[CANVAS, [{ ...reply }]]]),
       comments: new Map([[CANVAS, [{ ...comment }]]]),
-      activity: new Map(),
       decisions: new Map(),
       proposals: new Map(),
     })
@@ -187,7 +186,6 @@ describe('work addressed to an agent the canvas no longer has', () => {
       tasks: new Map(),
       feedback: new Map([[CANVAS, [open('outside')]]]),
       comments: new Map(),
-      activity: new Map(),
       decisions: new Map(),
       proposals: new Map(),
     })
@@ -200,7 +198,6 @@ describe('work addressed to an agent the canvas no longer has', () => {
       tasks: new Map(),
       feedback: new Map([[CANVAS, [open('resident')]]]),
       comments: new Map(),
-      activity: new Map(),
       decisions: new Map(),
       proposals: new Map(),
     })

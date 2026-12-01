@@ -83,7 +83,6 @@ describe('the skills a run is given', () => {
       tasks: new Map(),
       feedback: new Map(),
       comments: new Map([[CANVAS, [later, reply, root]]]),
-      activity: new Map(),
       decisions: new Map(),
       proposals: new Map(),
     })

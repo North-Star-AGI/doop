@@ -1,3 +1,4 @@
+import { activityOf, saveActivity } from './support/activityLog.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Canvas, Frame, ServerMessage } from '../shared/types.ts'
 import type { CanvasEvent } from '../server/events.ts'
@@ -18,7 +19,7 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
-  saveActivity: () => {},
+  saveActivity: (...args: Parameters<typeof saveActivity>) => saveActivity(...args),
   saveDecision: () => {},
   saveProposal: () => {},
 }))
@@ -72,7 +73,6 @@ beforeEach(() => {
     tasks: new Map(),
     feedback: new Map(),
     comments: new Map([[CANVAS.id, []]]),
-    activity: new Map([[CANVAS.id, []]]),
     decisions: new Map([[CANVAS.id, []]]),
     proposals: new Map(),
   })
@@ -106,7 +106,7 @@ describe('addCanvasComment', () => {
   it('reaches the room and the activity feed, and the event bus without a frame', () => {
     const c = place()!
     expect(broadcast).toHaveBeenCalledWith('c1', { type: 'comment', comment: c })
-    expect(actions.getActivity(CANVAS.id)[0]?.message).toBe('commented on the canvas: “Move the pricing closer”')
+    expect(activityOf(CANVAS.id)[0]?.message).toBe('commented on the canvas: “Move the pricing closer”')
     expect(seen).toEqual([{ type: 'comment.created', comment: c, frame: undefined, actorKind: 'user' }])
   })
 
@@ -137,7 +137,7 @@ describe('threads on a canvas comment', () => {
     expect(reply).toMatchObject({ parentId: root.id, pageId: 'p1', x: 820, y: 240, snippet: '' })
     expect(reply.frameId).toBeUndefined()
     expect(actions.commentThread(reply).map((c) => c.text)).toEqual(['Move the pricing closer', 'Agreed'])
-    expect(actions.getActivity(CANVAS.id)[0]?.message).toBe('replied to a comment on the canvas: “Agreed”')
+    expect(activityOf(CANVAS.id)[0]?.message).toBe('replied to a comment on the canvas: “Agreed”')
   })
 
   it('resolves like any thread and reports the resolution without a frame', () => {
