@@ -49,3 +49,68 @@ it('writes only the access column a change makes, leaving the others as the data
   const [row] = await server.sql(`select link_access, workspace_id from canvases where id = '${moved}'`)
   expect(row).toMatchObject({ link_access: null, workspace_id: workspaceId })
 })
+
+it('closes a share link once the database does, with no restart', async () => {
+  const visitor = await new Client(server).signUp('visitor@test.dev', 'Visitor')
+  expect((await owner.patch(`/api/canvases/${canvasId}`, { linkAccess: 'view' })).status).toBe(200)
+  expect((await visitor.get(`/api/canvases/${canvasId}`)).status).toBe(200)
+
+  await server.sql(`update canvases set link_access = null where id = '${canvasId}'`)
+
+  /* at once for a request that reads it afresh, and within the 10 s a person's read is kept */
+  await expect
+    .poll(async () => (await visitor.get(`/api/canvases/${canvasId}`)).status, { timeout: 15_000, interval: 500 })
+    .toBe(403)
+  expect(await visitor.joinWs(canvasId)).toEqual({ kind: 'closed', code: 4403 })
+})
+
+it('lets in a workspace member added in the database, with no restart', async () => {
+  const workspaceId = (await (await owner.post('/api/workspaces', { name: 'Studio' })).json()).id
+  const inWorkspace = (await (await owner.post('/api/canvases', { name: 'Team', workspaceId })).json()).id
+  const joiner = await new Client(server).signUp('joiner@test.dev', 'Joiner')
+  const joinerId = (await (await joiner.get('/api/me')).json()).id
+  await server.settleWrites()
+
+  await server.sql(
+    `insert into workspace_members (workspace_id, user_id, role, added_by, added_at)
+     values ('${workspaceId}', '${joinerId}', 'member', '${joinerId}', 0)`,
+  )
+
+  expect((await joiner.get(`/api/canvases/${inWorkspace}`)).status).toBe(200)
+  expect(await joiner.joinWs(inWorkspace)).toEqual({ kind: 'init' })
+})
+
+it('closes a link opened in the database when its workspace stops sharing, for good', async () => {
+  const workspaceId = (await (await owner.post('/api/workspaces', { name: 'Closed shop' })).json()).id
+  const kept = (await (await owner.post('/api/canvases', { name: 'Kept', workspaceId })).json()).id
+  await server.settleWrites()
+  await server.sql(`update canvases set link_access = 'view' where id = '${kept}'`)
+
+  expect((await owner.patch(`/api/workspaces/${workspaceId}`, { linkSharing: 'off' })).status).toBe(200)
+  expect((await owner.patch(`/api/workspaces/${workspaceId}`, { linkSharing: 'allowed' })).status).toBe(200)
+
+  const [row] = await server.sql(`select link_access from canvases where id = '${kept}'`)
+  expect(row).toMatchObject({ link_access: null })
+})
+
+it('answers an error and leaves access as it was when the database refuses the change', async () => {
+  const refused = (await (await owner.post('/api/canvases', { name: 'Refused' })).json()).id
+  await server.sql(
+    `create function refuse_link() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$`,
+  )
+  await server.sql(
+    'create trigger refuse_link before update of link_access on canvases for each row execute function refuse_link()',
+  )
+  try {
+    const answer = await owner.patch(`/api/canvases/${refused}`, { linkAccess: 'view' })
+    expect(answer.status).toBe(503)
+    expect(await answer.json()).toMatchObject({ code: 'access_not_saved' })
+  } finally {
+    await server.sql('drop trigger refuse_link on canvases')
+    await server.sql('drop function refuse_link()')
+  }
+
+  expect((await (await owner.get(`/api/canvases/${refused}`)).json()).linkAccess).toBeUndefined()
+  const [row] = await server.sql(`select link_access from canvases where id = '${refused}'`)
+  expect(row).toMatchObject({ link_access: null })
+})

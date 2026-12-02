@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import WebSocket from 'ws'
 import { Client, startServer, type Server } from './harness.ts'
 
 /**
@@ -223,8 +224,28 @@ describe('workspaces (self-hosted, billing off)', () => {
   }, 70_000)
 
   it('deleting the workspace returns its canvases to their owners', async () => {
-    expect((await teammate.delete(`/api/workspaces/${workspaceId}`)).status).toBe(404)
+    /* a member with the owner's canvas open, never invited to it */
+    expect((await owner.post(`/api/workspaces/${workspaceId}/members`, { email: 'ws-mate@test.dev' })).status).toBe(200)
+    const room = new WebSocket(`ws://localhost:${server.port}/ws`, { headers: { Cookie: teammate.header() } })
+    const closed = new Promise<number>((done) => room.on('close', (code) => done(code)))
+    const heard: string[] = []
+    await new Promise<void>((joined) => {
+      room.on('open', () =>
+        room.send(JSON.stringify({ type: 'join', canvasId, clientId: 'mate', name: 'Mate', kind: 'user' })),
+      )
+      room.on('message', (data) => {
+        const type = (JSON.parse(String(data)) as { type: string }).type
+        if (type === 'init') joined()
+        else heard.push(type)
+      })
+    })
+
+    /* a member who is not its owner may not delete it */
+    expect((await teammate.delete(`/api/workspaces/${workspaceId}`)).status).toBe(403)
     expect((await owner.delete(`/api/workspaces/${workspaceId}`)).status).toBe(200)
+    /* the room keeps nobody the canvas is no longer shared with, and tells them nothing of its owner's team */
+    expect(await closed).toBe(4403)
+    expect(heard).not.toContain('team')
     expect((await owner.get(`/api/workspaces/${workspaceId}`)).status).toBe(404)
     const canvas = await (await owner.get(`/api/canvases/${canvasId}`)).json()
     expect(canvas.workspaceId).toBeUndefined()

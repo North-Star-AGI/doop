@@ -21,9 +21,12 @@ const db = vi.hoisted(() => ({
   tokens: new Map<string, { canvasId: string; row: string }>(),
 }))
 
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
 vi.mock('../server/db/persist.ts', () => ({
   readTasks: async () => ({ tasks: [], feedback: [] }),
-  saveCanvasAccess: () => {},
+  writeCanvasAccess: async () => ({ linkClosed: false }),
+  noteActorSettings: () => {},
   saveCanvas: (c: Canvas) => void db.pages.set(c.id, JSON.stringify(c.pages ?? null)),
   refreshAssetRefs: () => {},
   saveFrame: (f: Frame) =>
@@ -156,13 +159,13 @@ actions.wire(
 
 let workspaces = 0
 
-function setup() {
+async function setup() {
   const canvas = store.createCanvas('commit order test')
   /* in a workspace whose library publishes a Badge this canvas has not used yet */
   const workspaceId = `ws-commit-${++workspaces}`
-  store.setWorkspace(canvas.id, workspaceId)
+  await store.setWorkspace(canvas.id, workspaceId)
   const library = store.createCanvas('commit order library')
-  store.setWorkspace(library.id, workspaceId)
+  await store.setWorkspace(library.id, workspaceId)
   const badge = blankComponent({ name: 'Badge', by: 'Tester' })
   store.saveComponent(library.id, badge)
   const badgeMain = actions.createFrame(library.id, { name: 'Badge', html: '' }, actor)!
@@ -226,7 +229,7 @@ function setup() {
   return { canvas, def, mainFrame, page, more, source, sourceMains, library, badgeMain }
 }
 
-type Made = ReturnType<typeof setup>
+type Made = Awaited<ReturnType<typeof setup>>
 
 /** Everything of a canvas a refused operation must leave exactly as it was, in memory. */
 async function memory(canvas: Canvas) {
@@ -709,7 +712,7 @@ describe('the time budget', () => {
 
 /** One run of a case with its Nth parse slow (0: none), and what it left. */
 async function attempt(name: string, at: number) {
-  const made = setup()
+  const made = await setup()
   await idle()
   const prepared = await OPERATIONS[name]!.prepare?.(made)
   await idle()
@@ -837,7 +840,7 @@ describe('what the write boundary closed', () => {
 
 describe('a refusal while a main is being updated', () => {
   it('saves no props, name or revision when the template cannot be read within budget', async () => {
-    const { canvas, def } = setup()
+    const { canvas, def } = await setup()
     stubEnv('DOOP_WORK_BUDGET_PARSE_MB', '1')
     const before = await memory(canvas)
     /* all but a few bytes of the budget are gone before the update begins */
@@ -862,7 +865,7 @@ describe('work that is optional once a change has landed', () => {
     ownClock()
     let applied = 0
     for (let at = 1; at <= 30; at++) {
-      const { canvas, page } = setup()
+      const { canvas, page } = await setup()
       await propagation.whenIdle()
       slow.parses = 0
       slow.offset = 0

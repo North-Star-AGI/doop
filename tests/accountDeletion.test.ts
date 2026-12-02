@@ -9,6 +9,7 @@ vi.mock('../server/db/persist.ts', () => {
   const noop = () => undefined
   return {
     deleteCanvas: noop,
+    deleteCanvasRow: async () => {},
     deleteFrame: noop,
     deleteGuideline: noop,
     deleteToken: noop,
@@ -54,10 +55,10 @@ beforeEach(() => {
 it('deletes only the canvases nobody else can reach, and leaves the rest', async () => {
   const mine = store.createCanvas('Private board', 'alice')
   const shared = store.createCanvas('Shared board', 'alice')
-  store.addMember(shared.id, 'bob', 'alice')
+  await store.addMember(shared.id, 'bob', 'alice')
   const inWorkspace = store.createCanvas('Team board', 'alice', 'ws1')
   const theirs = store.createCanvas("Bob's board", 'bob')
-  store.addMember(theirs.id, 'alice', 'bob')
+  await store.addMember(theirs.id, 'alice', 'bob')
   rig.workspaces.set('ws1', new Set(['alice', 'bob']))
 
   const result = await purgeUserData('alice')

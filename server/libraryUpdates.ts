@@ -64,7 +64,7 @@ export async function updateLibraryConsumers(
      spent budget: it reports how far it got */
   let committed = false
   for (const [index, consumer] of waiting.entries()) {
-    if (!options.canEdit(consumer.canvas_id)) {
+    if (!(await options.canEdit(consumer.canvas_id))) {
       report.skipped.push(noEditAccess(consumer))
       continue
     }
@@ -120,7 +120,7 @@ export async function updateLibraryConsumers(
           ? `the update was applied here, but stopped before its frames were counted: ${said}`
           : `the update stopped here, and nothing was changed on this canvas: ${said}`,
       })
-      notReached(library, waiting.slice(index + 1), report, named, noEditAccess, options)
+      await notReached(library, waiting.slice(index + 1), report, named, noEditAccess, options)
       break
     }
   }
@@ -147,7 +147,7 @@ function stopMessage(error: unknown): string | undefined {
 
 /** The canvases the walk did not reach, as they stand now: one that no longer uses the library
  *  (or is gone) is left out. */
-function notReached<Consumer extends { canvas_id: string }>(
+async function notReached<Consumer extends { canvas_id: string }>(
   library: Canvas,
   rest: Consumer[],
   report: LibraryUpdateReport,
@@ -159,7 +159,7 @@ function notReached<Consumer extends { canvas_id: string }>(
   for (const consumer of rest) {
     if (!using.has(consumer.canvas_id)) continue
     report.skipped.push(
-      options.canEdit(consumer.canvas_id)
+      (await options.canEdit(consumer.canvas_id))
         ? {
             ...named(consumer),
             reason: 'not_reached',

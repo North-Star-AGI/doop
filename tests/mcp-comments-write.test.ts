@@ -12,6 +12,8 @@ import type { Canvas, ElementComment, Frame } from '../shared/types.ts'
  * action seams so they can force branches; the real-state tests below let the
  * action layer run and mock only persistence, so they can read the stored
  * comment/activity/decision logs back. */
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
 vi.mock('../server/db/persist.ts', () => ({
   readTasks: async () => ({ tasks: [], feedback: [] }),
   refreshAssetRefs: () => {},

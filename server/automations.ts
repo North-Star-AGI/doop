@@ -8,7 +8,8 @@ import * as actions from './actions.ts'
 import * as allowance from './allowance.ts'
 import * as meta from './meta.ts'
 import { AutomationPullError, extensions } from './extensions.ts'
-import { hasDurableCanvasAccess } from './access.ts'
+import { canvasRoles } from './access.ts'
+import { roleAllows } from '../shared/canvasRole.ts'
 import { getUserName, isBanned } from './auth.ts'
 import { normalizePipeline, roleName } from '../shared/agents.ts'
 import { rosterFor } from './customAgents.ts'
@@ -128,14 +129,22 @@ function scheduleNext(
   return nextRunAt(row.schedule, after)
 }
 
+/** Which canvases the owner durably reaches, their access read once (and before any
+ *  transaction, which an access read must not wait inside). */
+type Reach = (canvasId: string) => boolean
+
+async function reachOf(ownerId: string): Promise<Reach> {
+  const { durable } = await canvasRoles(ownerId)
+  return (canvasId) => {
+    const canvas = store.getCanvas(canvasId)
+    return !!canvas && roleAllows(durable(canvas), 'edit')
+  }
+}
+
 /** Every step's canvas must be one the owner durably reaches — a share-link
  *  visit is not a place to park an automation that outlives the visit. */
-function checkCanvases(ownerId: string, steps: Step[]): string | undefined {
-  for (const s of steps) {
-    if (!s.canvasId) continue
-    const c = store.getCanvas(s.canvasId)
-    if (!c || !hasDurableCanvasAccess(ownerId, c)) return 'one of the canvases is not yours'
-  }
+function checkCanvases(reaches: Reach, steps: Step[]): string | undefined {
+  for (const s of steps) if (s.canvasId && !reaches(s.canvasId)) return 'one of the canvases is not yours'
   return undefined
 }
 
@@ -149,7 +158,7 @@ export interface AutomationInput {
 
 function parseInput(
   body: AutomationInput,
-  ownerId: string,
+  reaches: Reach,
   current?: AutomationRow,
 ): Pick<AutomationRow, 'name' | 'enabled' | 'schedule' | 'steps' | 'trigger'> | string {
   const name =
@@ -159,10 +168,8 @@ function parseInput(
   const trigger =
     body.trigger === undefined ? (current?.trigger ?? { type: 'schedule' as const }) : normalizeTrigger(body.trigger)
   if (typeof trigger === 'string') return trigger
-  if (trigger.type === 'approval' && trigger.canvasId) {
-    const canvas = store.getCanvas(trigger.canvasId)
-    if (!canvas || !hasDurableCanvasAccess(ownerId, canvas)) return 'the approval canvas is not yours'
-  }
+  if (trigger.type === 'approval' && trigger.canvasId && !reaches(trigger.canvasId))
+    return 'the approval canvas is not yours'
   const schedule =
     body.schedule === undefined ? (current?.schedule ?? normalizeSchedule({})) : normalizeSchedule(body.schedule)
   let steps: Step[]
@@ -172,7 +179,7 @@ function parseInput(
     if (typeof parsed === 'string') return parsed
     steps = narrowStepRoles(parsed, (canvasId) => rosterFor(store.getCanvas(canvasId)))
   }
-  const bad = checkCanvases(ownerId, steps)
+  const bad = checkCanvases(reaches, steps)
   if (bad) return bad
   if (trigger.type === 'approval' && steps.some((s) => s.canvasId && s.canvasId !== trigger.canvasId))
     return 'Approval workflow steps must use the watched canvas'
@@ -180,7 +187,7 @@ function parseInput(
 }
 
 export async function createAutomation(ownerId: string, body: AutomationInput): Promise<Automation | string> {
-  const parsed = parseInput(body, ownerId)
+  const parsed = parseInput(body, await reachOf(ownerId))
   if (typeof parsed === 'string') return parsed
   const now = Date.now()
   const row: AutomationRow = {
@@ -204,6 +211,7 @@ export async function updateAutomation(
   /* read, merge and write under a row lock: the next run is derived from
      the row as it is AFTER this request, never from a copy another request
      may already have changed */
+  const reaches = await reachOf(ownerId)
   const out = await db.transaction(async (tx) => {
     const [current] = await tx
       .select()
@@ -211,7 +219,7 @@ export async function updateAutomation(
       .where(and(eq(automations.id, id), eq(automations.ownerId, ownerId)))
       .for('update')
     if (!current) return undefined
-    const parsed = parseInput(body, ownerId, current)
+    const parsed = parseInput(body, reaches, current)
     if (typeof parsed === 'string') return parsed
     const now = Date.now()
     /* write only what this request carries: a rename must not put another
@@ -465,7 +473,7 @@ export async function advanceRun(id: string): Promise<void> {
       if (await isBanned(row.ownerId)) throw new StepError('The automation owner’s account is suspended')
       const incomplete = incompleteReason(state.steps)
       if (incomplete) throw new StepError(incomplete)
-      const bad = checkCanvases(row.ownerId, state.steps)
+      const bad = checkCanvases(await reachOf(row.ownerId), state.steps)
       if (bad) throw new StepError(bad)
       if (!state.sources.every(sourceIsCurrent))
         throw new StepError('An approved source changed or returned to draft. Review and approve it again.')
@@ -557,6 +565,10 @@ export async function runAutomation(
   id: string,
   opts: { scheduled?: boolean; approved?: boolean } = {},
 ): Promise<AutomationRun | undefined> {
+  /* the owner's reach is read first: an automation's owner never changes */
+  const [owner] = await db.select({ ownerId: automations.ownerId }).from(automations).where(eq(automations.id, id))
+  if (!owner) return undefined
+  const reaches = await reachOf(owner.ownerId)
   const run = await db.transaction(async (tx) => {
     const [row] = await tx.select().from(automations).where(eq(automations.id, id)).for('update')
     if (!row || !row.enabled) return undefined
@@ -571,7 +583,7 @@ export async function runAutomation(
     if (row.trigger.type === 'approval') {
       if (incompleteReason(row.steps, row.trigger)) return undefined
       const canvas = store.getCanvas(row.trigger.canvasId)
-      if (!canvas || !hasDurableCanvasAccess(row.ownerId, canvas)) return undefined
+      if (!canvas || !reaches(canvas.id)) return undefined
       const receipts = await tx
         .select({ frameId: automationApprovals.frameId, approvedAt: automationApprovals.approvedAt })
         .from(automationApprovals)

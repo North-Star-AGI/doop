@@ -22,6 +22,7 @@ import {
 import { byStack, frontOf, stackOf } from '../shared/frameStack.ts'
 import { htmlLoaded, setHtml, setHtmlMissHandler, unloadHtml, withHtml } from './frameHtml.ts'
 import { afterCommit, inTransaction, recordUndo, requireBoundary } from './journal.ts'
+import { accessWrite } from './accessReads.ts'
 import { needsWaking, placeheldHtml, readsKeptRevisions, wakingHtml, type WakeReport } from './frameRest.ts'
 import { forgetCounts } from './componentUsage.ts'
 import { runOperation } from './workBudget.ts'
@@ -187,28 +188,33 @@ class Store {
     }, `canvas:${c.id}`)
   }
 
-  /** Its owner, share link or workspace changed: the columns this operation changed are
-   *  written on their own (persist.saveCanvasAccess), since a content save never writes them, and
-   *  only those, so a column changed in the database meanwhile is not put back. */
-  private saveAccessLater(c: Canvas, columns: readonly persist.AccessColumn[]) {
-    const changed = this.accessChanges.get(c.id) ?? new Set<persist.AccessColumn>()
-    const added = columns.filter((column) => !changed.has(column))
-    for (const column of added) changed.add(column)
-    this.accessChanges.set(c.id, changed)
-    /* a change undone is not written: only what the operation still changed when it commits */
-    recordUndo(() => {
-      for (const column of added) changed.delete(column)
-      if (!changed.size && this.accessChanges.get(c.id) === changed) this.accessChanges.delete(c.id)
-    })
-    afterCommit(() => {
-      const written = this.accessChanges.get(c.id)
-      this.accessChanges.delete(c.id)
-      if (written && this.canvases.get(c.id) === c) persist.saveCanvasAccess(c, [...written])
-    }, `canvas-access:${c.id}`)
+  /** Store a change of who may open the canvas before memory changes (`accessWrite`: it throws
+   *  AccessNotSaved when Postgres did not take it, and nothing changes). Memory then follows the
+   *  row, so it is not undone with the operation. Undefined when the canvas went meanwhile; a move
+   *  into a workspace that has stopped sharing closes its link too (`linkClosed`). */
+  private async storeAccess(
+    c: Canvas,
+    change: persist.CanvasAccessChange,
+  ): Promise<{ linkClosed: boolean } | undefined> {
+    const written = await accessWrite(persist.writeCanvasAccess(c.id, change))
+    return this.canvases.get(c.id) === c ? written : undefined
   }
 
-  /** each canvas's access columns its open operation changed, until it commits */
-  private accessChanges = new Map<string, Set<persist.AccessColumn>>()
+  /** Memory took a stored access change: its room decides its connections again at once (the row
+   *  is written whatever the rest of the operation does), and a new owner or workspace is a new
+   *  team. */
+  private accessChanged(c: Canvas, teamChanged: boolean) {
+    this.accessListener(c.id, teamChanged)
+  }
+
+  /* Who hears that who may open a canvas changed, once the change commits: the server's room
+     (server/index.ts), which decides its connections again, since each keeps the role it joined
+     with. */
+  private accessListener: (canvasId: string, teamChanged: boolean) => void = () => {}
+
+  onAccessChanged(listener: (canvasId: string, teamChanged: boolean) => void) {
+    this.accessListener = listener
+  }
 
   /** A design edit landed: the canvas is as recent as it. */
   private touchCanvas(c: Canvas, at: number) {
@@ -838,6 +844,24 @@ class Store {
     return canvas
   }
 
+  /** A new canvas whose row is written before it is handed out (`persist.insertCanvas`), so
+   *  every canvas a request can see has a row its access is read from. What requests and agents
+   *  create through; `createCanvas` alone leaves the row to the queued save. When the row is not
+   *  written the canvas is taken back out and the error goes to the caller. */
+  async createStoredCanvas(name: string, ownerId?: string, workspaceId?: string, folderId?: string): Promise<Canvas> {
+    const canvas = this.createCanvas(name, ownerId, workspaceId, folderId)
+    try {
+      await accessWrite(persist.insertCanvas(canvas))
+    } catch (error) {
+      if (this.canvases.get(canvas.id) === canvas) {
+        this.canvases.delete(canvas.id)
+        this.pagesUsed.delete(canvas.id)
+      }
+      throw error
+    }
+    return canvas
+  }
+
   /** Copy reusable design content into a new private canvas. Collaboration,
    * activity, tasks, external connections and the gallery listing belong to
    * the source only. `name` defaults to "<source> copy"; `dropDemo` leaves
@@ -1139,86 +1163,94 @@ class Store {
     return c
   }
 
+  /* Who may open a canvas (its owner, share link, workspace, folder and invites) is stored before
+     memory changes, and the change answers only once it is: see `storeAccess`. */
+
   /** Take ownership of a pre-auth (unowned) canvas. No-op if already owned. */
-  claimCanvas(id: string, userId: string): Canvas | undefined {
+  async claimCanvas(id: string, userId: string): Promise<Canvas | undefined> {
     const c = this.canvases.get(id)
     if (!c || c.ownerId) return undefined
     requireBoundary('store.claimCanvas')
-    this.remember(c, ['ownerId'])
+    /* one claim wins: the row is given its owner only while it has none */
+    if (!(await accessWrite(persist.claimCanvasRow(id, userId))) || this.canvases.get(id) !== c) return undefined
     c.ownerId = userId
-    this.saveAccessLater(c, ['ownerId'])
+    this.accessChanged(c, true)
     return c
   }
 
   /** Owner-set link policy ('none' is the default and stored as unset).
    *  Deliberately does not bump updatedAt — a privacy toggle is not a
    *  design edit. */
-  setLinkAccess(id: string, mode: LinkAccess): Canvas | undefined {
+  async setLinkAccess(id: string, mode: LinkAccess): Promise<Canvas | undefined> {
     const c = this.canvases.get(id)
     if (!c) return undefined
     requireBoundary('store.setLinkAccess')
-    this.remember(c, ['linkAccess'])
+    if (!(await this.storeAccess(c, { linkAccess: mode }))) return undefined
     if (mode === 'none') delete c.linkAccess
     else c.linkAccess = mode
-    this.saveAccessLater(c, ['linkAccess'])
+    this.accessChanged(c, false)
     return c
   }
 
   /* ---- workspaces ---- */
 
   /** File a canvas in a workspace, or take it back to its owner's personal
-   *  space (undefined). Access checks are the caller's; like the privacy
-   *  toggles this is not a design edit, so updatedAt stays put. */
-  setWorkspace(id: string, workspaceId: string | undefined): Canvas | undefined {
+   *  space (undefined); `closeSharing` also takes its share link and gallery
+   *  listing away, in the same write. Access checks are the caller's; like the
+   *  privacy toggles this is not a design edit, so updatedAt stays put. */
+  async setWorkspace(id: string, workspaceId: string | undefined, closeSharing = false): Promise<Canvas | undefined> {
     const c = this.canvases.get(id)
     if (!c) return undefined
     requireBoundary('store.setWorkspace')
-    this.remember(c, ['workspaceId', 'folderId'])
+    /* folders are a workspace's own: a move lands on the top level */
+    const change: persist.CanvasAccessChange = { workspaceId: workspaceId ?? null, folderId: null }
+    if (closeSharing) change.linkAccess = 'none'
+    const written = await this.storeAccess(c, change)
+    if (!written) return undefined
     if (workspaceId) c.workspaceId = workspaceId
     else delete c.workspaceId
-    /* folders are a workspace's own: a move lands on the top level */
     delete c.folderId
-    this.saveAccessLater(c, ['workspaceId', 'folderId'])
+    if (closeSharing || written.linkClosed) this.closeSharing(c)
+    this.accessChanged(c, true)
     return c
   }
 
-  /** A workspace stopped sharing beyond the team: every canvas in it goes
-   *  private (share link back to no access) and leaves the Community gallery.
-   *  Returns the ids of the canvases it changed. */
+  /** A workspace stopped sharing beyond the team, and its canvases' share links are closed in the
+   *  database already (server/workspaces.ts): every canvas in it goes private here too, and leaves
+   *  the Community gallery. Returns the ids of the canvases it changed. */
   closePublicSharing(workspaceId: string): string[] {
     const closed: string[] = []
     for (const c of this.canvases.values()) {
-      if (c.workspaceId !== workspaceId) continue
-      if (this.closeCanvasSharing(c)) closed.push(c.id)
+      if (c.workspaceId !== workspaceId || (!c.linkAccess && c.publishedAt === undefined)) continue
+      requireBoundary('store.closePublicSharing')
+      this.closeSharing(c)
+      closed.push(c.id)
     }
     return closed
   }
 
-  /** Make one canvas private and take it out of the gallery; false when it
-   *  was neither shared by link nor listed. */
-  closeCanvasSharing(c: Canvas): boolean {
-    if (!c.linkAccess && c.publishedAt === undefined) return false
-    requireBoundary('store.closeCanvasSharing')
-    this.remember(c, ['linkAccess', 'publishedAt', 'category', 'description'])
+  /** A canvas whose share link is closed in the database: memory follows, and it leaves the
+   *  gallery (a content save, undone with its operation). */
+  private closeSharing(c: Canvas) {
     delete c.linkAccess
+    if (c.publishedAt === undefined) return
+    this.remember(c, ['publishedAt', 'category', 'description'])
     delete c.publishedAt
     delete c.description
     delete c.category
     this.saveCanvasLater(c)
-    this.saveAccessLater(c, ['linkAccess'])
-    return true
   }
 
   /** File a canvas in a folder of its workspace, or (undefined) on its top
    *  level. Access checks are the caller's; not a design edit. */
-  setFolder(id: string, folderId: string | undefined): Canvas | undefined {
+  async setFolder(id: string, folderId: string | undefined): Promise<Canvas | undefined> {
     const c = this.canvases.get(id)
     if (!c?.workspaceId) return undefined
     requireBoundary('store.setFolder')
-    this.remember(c, ['folderId'])
+    if (!(await this.storeAccess(c, { folderId: folderId ?? null }))) return undefined
     if (folderId) c.folderId = folderId
     else delete c.folderId
-    this.saveAccessLater(c, ['folderId'])
+    this.accessChanged(c, false)
     return c
   }
 
@@ -1235,19 +1267,17 @@ class Store {
     return n
   }
 
-  /** A workspace is going away: every canvas in it becomes personal again.
-   *  Returns the ids of the canvases it moved. */
+  /** A workspace is gone, and its canvases are personal again in the database already
+   *  (server/workspaces.ts): memory follows. Returns the ids of the canvases it moved. */
   detachWorkspace(workspaceId: string): string[] {
     const moved: string[] = []
     for (const c of this.canvases.values()) {
-      if (c.workspaceId === workspaceId) {
-        requireBoundary('store.detachWorkspace')
-        this.remember(c, ['workspaceId', 'folderId'])
-        delete c.workspaceId
-        delete c.folderId
-        this.saveAccessLater(c, ['workspaceId', 'folderId'])
-        moved.push(c.id)
-      }
+      if (c.workspaceId !== workspaceId) continue
+      requireBoundary('store.detachWorkspace')
+      delete c.workspaceId
+      delete c.folderId
+      this.accessChanged(c, true)
+      moved.push(c.id)
     }
     return moved
   }
@@ -1303,47 +1333,54 @@ class Store {
 
   /** Invite a user to collaborate, at `role`. Idempotent; the owner is never
    *  listed. An invite already there keeps its role: setMemberRole changes it. */
-  addMember(canvasId: string, userId: string, addedBy: string, role: CanvasRole = 'edit'): Canvas | undefined {
+  async addMember(
+    canvasId: string,
+    userId: string,
+    addedBy: string,
+    role: CanvasRole = 'edit',
+  ): Promise<Canvas | undefined> {
     const c = this.canvases.get(canvasId)
-    if (!c || c.ownerId === userId) return c
+    if (!c || c.ownerId === userId || c.memberIds?.includes(userId)) return c
+    requireBoundary('store.addMember')
+    await accessWrite(persist.saveMember(canvasId, userId, addedBy, Date.now(), role))
+    if (this.canvases.get(canvasId) !== c) return undefined
     if (!c.memberIds?.includes(userId)) {
-      requireBoundary('store.addMember')
-      this.remember(c, ['memberIds', 'memberRoles'])
       ;(c.memberIds ??= []).push(userId)
       if (role !== 'edit') c.memberRoles = { ...c.memberRoles, [userId]: role }
-      const at = Date.now()
-      afterCommit(() => persist.saveMember(canvasId, userId, addedBy, at, role))
     }
+    this.accessListener(canvasId, false)
     return c
   }
 
   /** Change what an invited member may do; false when they are not invited. */
-  setMemberRole(canvasId: string, userId: string, role: CanvasRole): boolean {
+  async setMemberRole(canvasId: string, userId: string, role: CanvasRole): Promise<boolean> {
     const c = this.canvases.get(canvasId)
     if (!c?.memberIds?.includes(userId)) return false
     requireBoundary('store.setMemberRole')
-    this.remember(c, ['memberRoles'])
+    await accessWrite(persist.saveMemberRole(canvasId, userId, role))
+    if (this.canvases.get(canvasId) !== c) return false
     const { [userId]: _was, ...others } = c.memberRoles ?? {}
     const next = role === 'edit' ? others : { ...others, [userId]: role }
     if (Object.keys(next).length) c.memberRoles = next
     else delete c.memberRoles
-    afterCommit(() => persist.saveMemberRole(canvasId, userId, role))
+    this.accessListener(canvasId, false)
     return true
   }
 
-  removeMember(canvasId: string, userId: string): boolean {
+  async removeMember(canvasId: string, userId: string): Promise<boolean> {
     const c = this.canvases.get(canvasId)
-    const idx = c?.memberIds?.indexOf(userId) ?? -1
-    if (!c || idx === -1) return false
+    if (!c?.memberIds?.includes(userId)) return false
     requireBoundary('store.removeMember')
-    this.remember(c, ['memberIds', 'memberRoles'])
-    c.memberIds!.splice(idx, 1)
+    await accessWrite(persist.deleteMember(canvasId, userId))
+    if (this.canvases.get(canvasId) !== c) return false
+    const idx = c.memberIds?.indexOf(userId) ?? -1
+    if (idx !== -1) c.memberIds!.splice(idx, 1)
     if (c.memberRoles?.[userId]) {
       const { [userId]: _gone, ...others } = c.memberRoles
       if (Object.keys(others).length) c.memberRoles = others
       else delete c.memberRoles
     }
-    afterCommit(() => persist.deleteMember(canvasId, userId))
+    this.accessListener(canvasId, false)
     return true
   }
 

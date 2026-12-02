@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Canvas } from '../shared/types.ts'
+import type { CanvasAccess, PersonAccess } from '../server/accessReads.ts'
 
 /* The access matrix behind every canvas gate (REST, the WS room, MCP): who
- * reads, who comments, who edits and who approves. Workspace membership,
- * folders and their grants are stubbed so the matrix needs no database. */
+ * reads, who comments, who edits and who approves. What the gate reads from
+ * the database (server/accessReads.ts) is built from this world instead, so
+ * the matrix needs no database. */
 const world = vi.hoisted(() => ({
-  /* who is in each workspace; 'ws-locked' has switched link sharing off */
+  /* who is in each workspace ('admin' is its admin); 'ws-locked' has switched link sharing off */
   members: { 'ws-1': ['owner', 'teammate', 'admin', 'approver', 'viewer'], 'ws-locked': ['owner'] } as Record<
     string,
     string[]
@@ -14,24 +16,54 @@ const world = vi.hoisted(() => ({
   folders: new Map<string, { id: string; workspaceId: string; parentId: string | null; access: string }>(),
   /* folder id -> user id -> role */
   grants: new Map<string, Record<string, string>>(),
+  /* the canvases the tests made, as their rows would hold them */
+  canvases: new Map<string, unknown>(),
 }))
-vi.mock('../server/workspaces.ts', () => ({
-  getWorkspace: (id: string) => (world.members[id] ? { id, approvals: world.approvals } : undefined),
-  isWorkspaceMember: (workspaceId: string, userId: string | undefined) =>
-    !!userId && !!world.members[workspaceId]?.includes(userId),
-  hasRole: (workspaceId: string, userId: string | undefined) =>
-    userId === 'admin' && !!world.members[workspaceId]?.includes(userId),
-  linkSharingAllowed: (workspaceId: string | undefined) => workspaceId !== 'ws-locked',
-}))
-vi.mock('../server/folders.ts', () => ({
-  getFolder: (id: string | undefined) => (id ? world.folders.get(id) : undefined),
-  rootFolder: (id: string) => {
-    let folder = world.folders.get(id)
-    while (folder?.parentId) folder = world.folders.get(folder.parentId)
-    return folder
-  },
-  grantedRole: (folderId: string, userId: string) => world.grants.get(folderId)?.[userId] ?? null,
-}))
+vi.mock('../server/accessReads.ts', () => {
+  const person = (userId: string): PersonAccess => {
+    const workspaces = new Map<string, 'admin' | 'member'>()
+    for (const [id, people] of Object.entries(world.members))
+      if (people.includes(userId)) workspaces.set(id, userId === 'admin' ? 'admin' : 'member')
+    const folders = new Map(
+      [...world.folders.values()]
+        .filter((f) => workspaces.has(f.workspaceId))
+        .map((f) => [f.id, f as PersonAccess['folders'] extends Map<string, infer F> ? F : never]),
+    )
+    const grants = new Map<string, never>()
+    for (const [folderId, byUser] of world.grants)
+      if (folders.has(folderId) && byUser[userId]) grants.set(folderId, byUser[userId] as never)
+    return { userId, workspaces, folders, grants }
+  }
+  const row = (c: Canvas): CanvasAccess => {
+    const workspaceId = c.workspaceId && world.members[c.workspaceId] ? c.workspaceId : undefined
+    return {
+      id: c.id,
+      ...(c.ownerId ? { ownerId: c.ownerId } : {}),
+      linkAccess: (['view', 'comment', 'edit'] as const).find((level) => level === c.linkAccess) ?? 'none',
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(workspaceId && c.folderId ? { folderId: c.folderId } : {}),
+      invites: new Map((c.memberIds ?? []).map((id) => [id, c.memberRoles?.[id] ?? 'edit'])),
+      linkSharing: c.workspaceId === 'ws-locked' ? 'off' : 'allowed',
+      approvals: world.approvals,
+    }
+  }
+  return {
+    personAccess: async (userId: string) => person(userId),
+    accessOn: async (userId: string, id: string) => [
+      person(userId),
+      world.canvases.has(id) ? row(world.canvases.get(id) as Canvas) : undefined,
+    ],
+    readPeopleAccess: async (ids: string[]) => new Map(ids.map((id) => [id, person(id)])),
+    readCanvasesAccess: async (ids: string[]) =>
+      new Map(ids.flatMap((id) => (world.canvases.has(id) ? [[id, row(world.canvases.get(id) as Canvas)]] : []))),
+    workspacePolicies: async (ids: string[]) =>
+      new Map(
+        ids
+          .filter((id) => world.members[id])
+          .map((id) => [id, { linkSharing: id === 'ws-locked' ? 'off' : 'allowed', approvals: world.approvals }]),
+      ),
+  }
+})
 
 const {
   canAccessCanvas,
@@ -40,15 +72,18 @@ const {
   canEditCanvas,
   canManageCanvas,
   canvasRole,
+  canvasRoles,
   guestCanvasRole,
   hasDurableCanvasAccess,
   roomMessageNeeds,
 } = await import('../server/access.ts')
 const { roleAllows, storedLinkAccess, toLinkAccess } = await import('../shared/canvasRole.ts')
+const { store } = await import('../server/store.ts')
 
+let made = 0
 function canvas(overrides: Partial<Canvas> = {}): Canvas {
-  return {
-    id: 'c1',
+  const c: Canvas = {
+    id: `c${++made}`,
     name: 'Matrix',
     ownerId: 'owner',
     memberIds: ['member'],
@@ -58,6 +93,8 @@ function canvas(overrides: Partial<Canvas> = {}): Canvas {
     frames: [],
     ...overrides,
   }
+  world.canvases.set(c.id, c)
+  return c
 }
 
 describe('canvasRole', () => {
@@ -67,39 +104,52 @@ describe('canvasRole', () => {
     ['view', 'view'],
     ['comment', 'comment'],
     ['edit', 'edit'],
-  ] as const)('a stranger on a %s link gets %s', (link, expected) => {
+  ] as const)('a stranger on a %s link gets %s', async (link, expected) => {
     const c = canvas({ linkAccess: link })
-    expect(canvasRole('stranger', c)).toBe(expected === 'none' ? null : expected)
+    expect(await canvasRole('stranger', c)).toBe(expected === 'none' ? null : expected)
   })
 
-  it.each(['owner', 'member', 'teammate'])('%s edits whatever the link says', (user) => {
+  it.each(['owner', 'member', 'teammate'])('%s edits whatever the link says', async (user) => {
     for (const link of [undefined, 'none', 'view', 'comment', 'edit'] as const) {
-      expect(canvasRole(user, canvas({ linkAccess: link }))).toBe('edit')
+      expect(await canvasRole(user, canvas({ linkAccess: link }))).toBe('edit')
     }
   })
 
-  it('reads an unknown stored value as private', () => {
+  it('reads an unknown stored value as private', async () => {
     const c = canvas({ linkAccess: 'admin' as unknown as Canvas['linkAccess'] })
-    expect(canvasRole('stranger', c)).toBeNull()
+    expect(await canvasRole('stranger', c)).toBeNull()
   })
 
-  it('gives signed-out callers nothing, even on an edit link', () => {
-    expect(canvasRole(undefined, canvas({ linkAccess: 'edit' }))).toBeNull()
+  it('gives signed-out callers nothing, even on an edit link', async () => {
+    expect(await canvasRole(undefined, canvas({ linkAccess: 'edit' }))).toBeNull()
   })
 
   it.each(['view', 'comment', 'edit'] as const)(
     'closes a %s link in a workspace that switched link sharing off',
-    (link) => {
+    async (link) => {
       const c = canvas({ linkAccess: link, workspaceId: 'ws-locked' })
-      expect(canvasRole('stranger', c)).toBeNull()
-      expect(guestCanvasRole(c)).toBeNull()
-      expect(canvasRole('owner', c)).toBe('edit')
-      expect(canvasRole('member', c)).toBe('edit')
+      expect(await canvasRole('stranger', c)).toBeNull()
+      expect(await guestCanvasRole(c)).toBeNull()
+      expect(await canvasRole('owner', c)).toBe('edit')
+      expect(await canvasRole('member', c)).toBe('edit')
     },
   )
 
-  it('keeps ownerless legacy canvases open so they can be claimed', () => {
-    expect(canvasRole(undefined, canvas({ ownerId: undefined }))).toBe('edit')
+  it('closes such a link for lists and loops over many canvases too (a component import, say)', async () => {
+    const locked = canvas({ linkAccess: 'edit', workspaceId: 'ws-locked' })
+    const open = canvas({ linkAccess: 'view' })
+    const listed = vi.spyOn(store, 'allCanvases').mockReturnValue([locked, open])
+    try {
+      const roles = await canvasRoles('stranger')
+      expect(roles.role(locked)).toBeNull()
+      expect(roles.role(open)).toBe('view')
+    } finally {
+      listed.mockRestore()
+    }
+  })
+
+  it('keeps ownerless legacy canvases open so they can be claimed', async () => {
+    expect(await canvasRole(undefined, canvas({ ownerId: undefined }))).toBe('edit')
   })
 })
 
@@ -110,64 +160,64 @@ describe('folders, invites and approvers', () => {
   world.grants.set('board', { viewer: 'view' })
   world.grants.set('marketing', { approver: 'approve', viewer: 'edit' })
 
-  it('a private folder shows its canvases to the people it is shared with and to admins only', () => {
+  it('a private folder shows its canvases to the people it is shared with and to admins only', async () => {
     const deck = canvas({ folderId: 'board', memberIds: [] })
-    expect(canvasRole('teammate', deck)).toBeNull()
-    expect(canvasRole('viewer', deck)).toBe('view')
-    expect(canvasRole('admin', deck)).toBe('edit')
+    expect(await canvasRole('teammate', deck)).toBeNull()
+    expect(await canvasRole('viewer', deck)).toBe('view')
+    expect(await canvasRole('admin', deck)).toBe('edit')
     /* having made it grants nothing inside a workspace */
-    expect(canvasRole('owner', deck)).toBeNull()
-    expect(canManageCanvas('owner', deck)).toBe(false)
-    expect(canManageCanvas('admin', deck)).toBe(true)
+    expect(await canvasRole('owner', deck)).toBeNull()
+    expect(await canManageCanvas('owner', deck)).toBe(false)
+    expect(await canManageCanvas('admin', deck)).toBe(true)
   })
 
-  it('a subfolder follows its top-level folder, whatever it stores', () => {
+  it('a subfolder follows its top-level folder, whatever it stores', async () => {
     const deck = canvas({ folderId: 'board-q3', memberIds: [] })
-    expect(canvasRole('teammate', deck)).toBeNull()
-    expect(canvasRole('viewer', deck)).toBe('view')
+    expect(await canvasRole('teammate', deck)).toBeNull()
+    expect(await canvasRole('viewer', deck)).toBe('view')
   })
 
-  it('an open folder gives everyone its level, and its grants more', () => {
+  it('an open folder gives everyone its level, and its grants more', async () => {
     const ebook = canvas({ folderId: 'marketing', memberIds: [] })
-    expect(canvasRole('teammate', ebook)).toBe('view')
-    expect(canvasRole('viewer', ebook)).toBe('edit')
-    expect(canvasRole('approver', ebook)).toBe('edit')
+    expect(await canvasRole('teammate', ebook)).toBe('view')
+    expect(await canvasRole('viewer', ebook)).toBe('edit')
+    expect(await canvasRole('approver', ebook)).toBe('edit')
   })
 
-  it('a folder that is gone gives members nothing', () => {
+  it('a folder that is gone gives members nothing', async () => {
     const lost = canvas({ folderId: 'deleted', memberIds: [] })
-    expect(canvasRole('teammate', lost)).toBeNull()
-    expect(canvasRole('admin', lost)).toBe('edit')
+    expect(await canvasRole('teammate', lost)).toBeNull()
+    expect(await canvasRole('admin', lost)).toBe('edit')
   })
 
-  it('an invite carries its own role, and the highest grant wins', () => {
+  it('an invite carries its own role, and the highest grant wins', async () => {
     const invited = canvas({ folderId: 'board', memberIds: ['teammate'], memberRoles: { teammate: 'comment' } })
-    expect(canvasRole('teammate', invited)).toBe('comment')
-    expect(canvasRole('teammate', canvas({ workspaceId: undefined, memberRoles: { member: 'view' } }))).toBe(null)
-    expect(canvasRole('member', canvas({ workspaceId: undefined, memberRoles: { member: 'view' } }))).toBe('view')
-    expect(canvasRole('teammate', canvas({ folderId: 'marketing', memberIds: ['teammate'] }))).toBe('edit')
+    expect(await canvasRole('teammate', invited)).toBe('comment')
+    expect(await canvasRole('teammate', canvas({ workspaceId: undefined, memberRoles: { member: 'view' } }))).toBe(null)
+    expect(await canvasRole('member', canvas({ workspaceId: undefined, memberRoles: { member: 'view' } }))).toBe('view')
+    expect(await canvasRole('teammate', canvas({ folderId: 'marketing', memberIds: ['teammate'] }))).toBe('edit')
   })
 
-  it('someone who left the workspace keeps only what an invite or link gives them', () => {
+  it('someone who left the workspace keeps only what an invite or link gives them', async () => {
     const made = canvas({ ownerId: 'leaver', memberIds: [] })
-    expect(canvasRole('leaver', made)).toBeNull()
-    expect(hasDurableCanvasAccess('leaver', made, 'view')).toBe(false)
+    expect(await canvasRole('leaver', made)).toBeNull()
+    expect(await hasDurableCanvasAccess('leaver', made, 'view')).toBe(false)
   })
 
-  it('approvers only: editors edit but only approvers and admins approve', () => {
+  it('approvers only: editors edit but only approvers and admins approve', async () => {
     const ebook = canvas({ folderId: 'marketing', memberIds: [], linkAccess: 'edit' })
     const loose = canvas({ memberIds: [] })
-    expect(canApproveCanvas('viewer', ebook)).toBe(true)
+    expect(await canApproveCanvas('viewer', ebook)).toBe(true)
     world.approvals = 'approvers'
     try {
-      expect(canEditCanvas('viewer', ebook)).toBe(true)
-      expect(canApproveCanvas('viewer', ebook)).toBe(false)
-      expect(canApproveCanvas('approver', ebook)).toBe(true)
-      expect(canApproveCanvas('admin', ebook)).toBe(true)
-      expect(canApproveCanvas('stranger', ebook)).toBe(false) // an edit link
-      expect(canApproveCanvas('teammate', loose)).toBe(false) // the top level: admins only
-      expect(canApproveCanvas('admin', loose)).toBe(true)
-      expect(canApproveCanvas('teammate', ebook)).toBe(false) // views it
+      expect(await canEditCanvas('viewer', ebook)).toBe(true)
+      expect(await canApproveCanvas('viewer', ebook)).toBe(false)
+      expect(await canApproveCanvas('approver', ebook)).toBe(true)
+      expect(await canApproveCanvas('admin', ebook)).toBe(true)
+      expect(await canApproveCanvas('stranger', ebook)).toBe(false) // an edit link
+      expect(await canApproveCanvas('teammate', loose)).toBe(false) // the top level: admins only
+      expect(await canApproveCanvas('admin', loose)).toBe(true)
+      expect(await canApproveCanvas('teammate', ebook)).toBe(false) // views it
     } finally {
       world.approvals = 'editors'
     }
@@ -182,36 +232,36 @@ describe('the read / comment / edit gates', () => {
     ['none', false, false, false],
   ] as const
 
-  it.each(table)('a %s link: read %s, comment %s, edit %s', (link, read, comment, edit) => {
+  it.each(table)('a %s link: read %s, comment %s, edit %s', async (link, read, comment, edit) => {
     const c = canvas({ linkAccess: link === 'none' ? undefined : link })
-    expect(canAccessCanvas('stranger', c)).toBe(read)
-    expect(canCommentCanvas('stranger', c)).toBe(comment)
-    expect(canEditCanvas('stranger', c)).toBe(edit)
+    expect(await canAccessCanvas('stranger', c)).toBe(read)
+    expect(await canCommentCanvas('stranger', c)).toBe(comment)
+    expect(await canEditCanvas('stranger', c)).toBe(edit)
   })
 
-  it('never counts a share link, at any level, as durable access', () => {
+  it('never counts a share link, at any level, as durable access', async () => {
     for (const link of ['view', 'comment', 'edit'] as const) {
-      expect(hasDurableCanvasAccess('stranger', canvas({ linkAccess: link }))).toBe(false)
+      expect(await hasDurableCanvasAccess('stranger', canvas({ linkAccess: link }))).toBe(false)
     }
-    expect(hasDurableCanvasAccess('teammate', canvas())).toBe(true)
+    expect(await hasDurableCanvasAccess('teammate', canvas())).toBe(true)
   })
 })
 
 describe('room messages', () => {
-  it('lets every reader share cursors and viewports but keeps frame edits to editors', () => {
+  it('lets every reader share cursors and viewports but keeps frame edits to editors', async () => {
     expect(roomMessageNeeds({ type: 'cursor', x: 1, y: 2 })).toBe('view')
     expect(roomMessageNeeds({ type: 'viewport', viewport: { x: 0, y: 0, zoom: 1, width: 1, height: 1 } })).toBe('view')
     expect(roomMessageNeeds({ type: 'editing', frameId: 'f1' })).toBe('edit')
     expect(roomMessageNeeds({ type: 'frame:drag', frameId: 'f1', x: 0, y: 0, width: 1, height: 1 })).toBe('edit')
   })
 
-  it('treats a message type it does not know as an edit', () => {
+  it('treats a message type it does not know as an edit', async () => {
     expect(roomMessageNeeds({ type: 'frame:delete' } as never)).toBe('edit')
   })
 })
 
 describe('link access values', () => {
-  it('ranks roles view < comment < edit', () => {
+  it('ranks roles view < comment < edit', async () => {
     expect(roleAllows('edit', 'comment')).toBe(true)
     expect(roleAllows('comment', 'comment')).toBe(true)
     expect(roleAllows('comment', 'edit')).toBe(false)
@@ -219,7 +269,7 @@ describe('link access values', () => {
     expect(roleAllows(null, 'view')).toBe(false)
   })
 
-  it('stores private as unset and reads legacy values back', () => {
+  it('stores private as unset and reads legacy values back', async () => {
     expect(storedLinkAccess('none')).toBeUndefined()
     expect(storedLinkAccess(null)).toBeUndefined()
     expect(storedLinkAccess('edit')).toBe('edit')

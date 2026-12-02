@@ -2,10 +2,13 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import type { Actor, ServerMessage } from '../shared/types'
 
 /* persistence is not under test: what the entry does with an operation is */
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
 vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveActivity: () => {},
-  saveCanvasAccess: () => {},
+  writeCanvasAccess: async () => ({ linkClosed: false }),
+  noteActorSettings: () => {},
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},
@@ -76,13 +79,13 @@ let workspaceId: string
 let libraryId: string
 let consumerId: string
 
-function workspaceCanvas(name: string) {
+async function workspaceCanvas(name: string) {
   const canvas = store.createCanvas(name, OWNER)
-  store.setWorkspace(canvas.id, workspaceId)
+  await store.setWorkspace(canvas.id, workspaceId)
   return canvas.id
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   for (const canvas of store.allCanvases()) {
     unpublishLibrary(canvas.id)
     store.canvases.delete(canvas.id)
@@ -94,11 +97,11 @@ beforeEach(() => {
     () => {},
   )
   /* a library publishing a Chip that names its --brand token */
-  libraryId = workspaceCanvas('Design system')
+  libraryId = await workspaceCanvas('Design system')
   actions.createTokens(libraryId, [{ name: '--brand', type: 'color', value: '#0177d3' }], user)
   createComponentFromHtml(libraryId, chip, user)
   publishToLibrary(libraryId, undefined, user, OWNER)
-  consumerId = workspaceCanvas('Landing')
+  consumerId = await workspaceCanvas('Landing')
   sent = []
 })
 
@@ -209,7 +212,7 @@ describe('the workspace library through the canvas write entry', () => {
     expect(tokensOn(consumerId)).toEqual(['--brand'])
 
     /* a carry that fails is logged by the entry's carrier, and takes nothing of the frame back */
-    const other = workspaceCanvas('Pricing')
+    const other = await workspaceCanvas('Pricing')
     const refused = refuseTokens()
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
     const second = actions.createFrame(
@@ -307,8 +310,8 @@ describe('update everywhere, one write per canvas', () => {
   beforeAll(() => wireCanvasWrites())
 
   beforeEach(async () => {
-    secondId = workspaceCanvas('Pricing')
-    thirdId = workspaceCanvas('About')
+    secondId = await workspaceCanvas('Pricing')
+    thirdId = await workspaceCanvas('About')
     for (const id of [consumerId, secondId, thirdId])
       await runCanvasWrite(id, { type: 'import-component', from: libraryId, component: 'Chip', actor: user })
     edited = publishNewChip()

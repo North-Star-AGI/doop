@@ -28,6 +28,7 @@ import { isDeleted, isHollow, wireComponent, type ComponentDef, type ComponentIs
 import { MAX_DECISION_CHARS } from '../shared/designDecisions.ts'
 import { MAX_PAGES, PageLimitError, store } from './store.ts'
 import * as persist from './db/persist.ts'
+import { accessWrite } from './accessReads.ts'
 import * as thumbs from './thumbs.ts'
 import { colorFor } from '../shared/types.ts'
 import { agentKeyOf, isAgentsTask } from '../shared/agentIdentity.ts'
@@ -3420,8 +3421,16 @@ export const deleteFrame = atomic(function deleteFrame(frameId: string, actor: A
   return frame
 })
 
-/** Remove a canvas with everything attached to it; viewers are told to leave. */
-export const deleteCanvas = atomic(function deleteCanvas(canvasId: string): boolean {
+/** Remove a canvas with everything attached to it; viewers are told to leave. Its row and invites
+ *  go first, awaited (`persist.deleteCanvasRow`), so nobody keeps access to it; when Postgres does
+ *  not take that, nothing changes and the error goes to the caller (AccessNotSaved). */
+export async function deleteCanvas(canvasId: string): Promise<boolean> {
+  if (!store.getCanvas(canvasId)) return false
+  await accessWrite(persist.deleteCanvasRow(canvasId))
+  return dropCanvas(canvasId)
+}
+
+const dropCanvas = atomic(function dropCanvas(canvasId: string): boolean {
   const c = store.deleteCanvas(canvasId)
   forgetLibrary(canvasId)
   if (!c) return false

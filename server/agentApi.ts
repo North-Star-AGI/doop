@@ -170,9 +170,14 @@ export function mountAgentApi(app: express.Express): void {
 
   const agentOf = (res: express.Response) => res.locals.agent as Agent
   /* a canvas the account can read but not change says so, rather than claiming it is not there */
-  const allowed = (res: express.Response, canvasId: string | undefined, need: CanvasRole, what: string): boolean => {
+  const allowed = async (
+    res: express.Response,
+    canvasId: string | undefined,
+    need: CanvasRole,
+    what: string,
+  ): Promise<boolean> => {
     const canvas = canvasId ? store.getCanvas(canvasId) : undefined
-    const role = canvas ? canvasRole(agentOf(res).userId, canvas) : null
+    const role = canvas ? await canvasRole(agentOf(res).userId, canvas) : null
     if (roleAllows(role, need)) return true
     if (role) fail(res, 403, 'forbidden', `this account can only ${role} on that canvas`)
     else fail(res, 404, 'not_found', `no ${what} with that id accessible to this account`)
@@ -204,9 +209,11 @@ export function mountAgentApi(app: express.Express): void {
     route(
       'api frame.read',
       (req) => ({ frame_id: req.params.id ?? '' }),
-      (req, res) => {
+      async (req, res) => {
+        const found = store.getFrame(req.params.id ?? '')
+        if (!(await allowed(res, found?.canvasId, 'view', 'frame'))) return
         const frame = store.getFrame(req.params.id ?? '')
-        if (!allowed(res, frame?.canvasId, 'view', 'frame') || !frame) return
+        if (!frame) return fail(res, 404, 'not_found', 'no frame with that id accessible to this account')
         actions.heartbeatAgent(frame.canvasId, agentOf(res).actor)
         const headers = headersOf(frame)
         const body = req.query.form === 'rendered' ? composedHtml(frame.canvasId, frame.html) : compactFrameHtml(frame)
@@ -223,7 +230,7 @@ export function mountAgentApi(app: express.Express): void {
       (req) => ({ frame_id: req.params.id ?? '' }),
       async (req, res) => {
         const current = store.getFrame(req.params.id ?? '')
-        if (!allowed(res, current?.canvasId, 'edit', 'frame') || !current) return
+        if (!(await allowed(res, current?.canvasId, 'edit', 'frame')) || !current) return
         const ifUpdatedAt = expectedVersion(req)
         if (ifUpdatedAt === 'invalid')
           return fail(res, 400, 'invalid', 'If-Match takes the version from this frame’s ETag')
@@ -256,7 +263,7 @@ export function mountAgentApi(app: express.Express): void {
       (req) => ({ canvas_id: req.params.id ?? '' }),
       async (req, res) => {
         const canvasId = req.params.id ?? ''
-        if (!allowed(res, canvasId, 'edit', 'canvas')) return
+        if (!(await allowed(res, canvasId, 'edit', 'canvas'))) return
         const canvas = store.getCanvas(canvasId)
         const text = (key: string) => (typeof req.query[key] === 'string' ? req.query[key].trim() : '')
         const size = (key: string) => {

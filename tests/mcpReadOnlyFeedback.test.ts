@@ -9,6 +9,8 @@ import type { Canvas, Frame, TaskFeedback } from '../shared/types.ts'
 /* A tool annotated readOnlyHint: true must not write. Claiming human feedback
  * writes (deliveredAt, claimedBy, a broadcast), so reads only announce it and
  * the tools that change the canvas keep claiming. */
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
 vi.mock('../server/db/persist.ts', () => ({
   readTasks: async () => ({ tasks: [], feedback: [] }),
   refreshAssetRefs: () => {},

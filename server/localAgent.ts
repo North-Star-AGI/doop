@@ -16,7 +16,8 @@ import { localAgentRuns } from './localAgentRuns.ts'
 import { getLocalAgentPreference, saveLocalAgentPreference } from './localAgentPreferences.ts'
 import { getCliAgentPreferences, saveCliAgentPreference } from './cliAgentPreferences.ts'
 import { store } from './store.ts'
-import { canEditCanvas } from './access.ts'
+import { canEditCanvas, canvasRoles } from './access.ts'
+import { roleAllows } from '../shared/canvasRole.ts'
 import { isBanned } from './auth.ts'
 import { onFeedback } from './resident.ts'
 import { canvasesWithWaitingWork } from './actions.ts'
@@ -101,10 +102,13 @@ localAgentRouter.put('/cli/:agent', (req, res, next) => {
 })
 
 /** Re-run the resident on every canvas this person can edit that has work waiting: a
- *  connection that just came on can make their queued work runnable. */
+ *  connection that just came on can make their queued work runnable. Their access is read once. */
 export function wake(userId: string) {
-  const editable = [...store.canvases.values()].filter((canvas) => canEditCanvas(userId, canvas))
-  canvasesWithWaitingWork(editable.map((canvas) => canvas.id))
+  canvasRoles(userId)
+    .then(({ role }) => {
+      const editable = [...store.canvases.values()].filter((canvas) => roleAllows(role(canvas), 'edit'))
+      return canvasesWithWaitingWork(editable.map((canvas) => canvas.id))
+    })
     .then((waiting) => {
       for (const canvasId of waiting) onFeedback(canvasId)
     })
@@ -163,7 +167,7 @@ export async function handleLocalAgentMcp(req: Request<{ id: string }>, res: Res
   const id = req.params.id ?? ''
   const run = localAgentRuns.authorized(id, token)
   const canvas = run && (await store.load(run.request.canvasId))
-  if (!run || !canvas || !canEditCanvas(run.userId, canvas) || (await isBanned(run.userId))) {
+  if (!run || !canvas || !(await canEditCanvas(run.userId, canvas)) || (await isBanned(run.userId))) {
     res.status(403).json({ error: 'Local run unavailable' })
     return
   }

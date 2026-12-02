@@ -64,7 +64,7 @@ export interface ToolContext {
   /** may this account read that other canvas? a library is only imported from one it can */
   canRead: (canvasId: string) => boolean
   /** may this account change that other canvas? update_library_everywhere writes only where it can */
-  canEdit: (canvasId: string) => boolean
+  canEdit: (canvasId: string) => boolean | Promise<boolean>
   /** canvases this account can read, for the library listing */
   readableCanvases: () => Canvas[]
   /** the account acting: the person an agent works for. Publishing is checked against it */

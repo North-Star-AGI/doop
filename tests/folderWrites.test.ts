@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 /**
- * A write that takes folder access away is saved before memory changes
+ * A write that changes folder access is saved before memory changes
  * (server/folders.ts): when the database refuses it, nothing changes, so a
  * restart cannot bring back what the admin was told was gone.
  */
@@ -29,6 +29,7 @@ const database = vi.hoisted(() => {
 vi.mock('../server/db/index.ts', () => ({ db: database.db }))
 
 const folders = await import('../server/folders.ts')
+const { AccessNotSaved } = await import('../server/accessReads.ts')
 
 describe('folder writes that take access away', () => {
   beforeEach(() => {
@@ -36,9 +37,9 @@ describe('folder writes that take access away', () => {
   })
 
   async function sharedWithExec() {
-    const folder = folders.createFolder('ws', 'Board', null, 'admin')
-    const group = folders.createGroup('ws', 'Exec', 'admin')
-    folders.addGroupMember(group, 'exec', 'admin')
+    const folder = await folders.createFolder('ws', 'Board', null, 'admin')
+    const group = await folders.createGroup('ws', 'Exec', 'admin')
+    await folders.addGroupMember(group, 'exec', 'admin')
     await folders.setGrant(folder, { principalType: 'group', principalId: group.id }, 'edit', 'admin')
     await folders.setGrant(folder, { principalType: 'user', principalId: 'cfo' }, 'approve', 'admin')
     return { folder, group }
@@ -48,7 +49,7 @@ describe('folder writes that take access away', () => {
     const { folder, group } = await sharedWithExec()
     database.state.refuse = true
 
-    await expect(folders.setFolderAccess(folder, 'none')).rejects.toThrow('database refused')
+    await expect(folders.setFolderAccess(folder, 'none')).rejects.toThrow(AccessNotSaved)
     await expect(folders.setGrant(folder, { principalType: 'user', principalId: 'cfo' }, null, 'a')).rejects.toThrow()
     await expect(folders.setGrant(folder, { principalType: 'user', principalId: 'cfo' }, 'view', 'a')).rejects.toThrow()
     await expect(folders.removeGroupMember(group, 'exec')).rejects.toThrow()

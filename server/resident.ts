@@ -88,8 +88,8 @@ import {
   libraryFeatureEvent,
   runComponentTool,
 } from './componentTools.ts'
-import { canApproveCanvas, canvasRole, canvasesFor } from './access.ts'
-import { roleAllows } from '../shared/canvasRole.ts'
+import { canApproveCanvas, canvasRole, canvasRoles } from './access.ts'
+import { roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import {
   PreviewQueryError,
   previewCombinations,
@@ -1830,14 +1830,14 @@ function checkedInput(name: string, input: unknown): { ok: true; input: unknown 
   return { ok: false, error: `Invalid arguments for ${name}: ${issues.join('; ')}` }
 }
 
-function canReadCanvas(userId: string, canvasId: string): boolean {
+async function canReadCanvas(userId: string, canvasId: string): Promise<boolean> {
   const other = store.getCanvas(canvasId)
-  return !!other && roleAllows(canvasRole(userId, other), 'view')
+  return !!other && roleAllows(await canvasRole(userId, other), 'view')
 }
 
-function canEditCanvas(userId: string, canvasId: string): boolean {
+async function canEditCanvas(userId: string, canvasId: string): Promise<boolean> {
   const other = store.getCanvas(canvasId)
-  return !!other && roleAllows(canvasRole(userId, other), 'edit')
+  return !!other && roleAllows(await canvasRole(userId, other), 'edit')
 }
 
 /** Whose access a run reads other canvases with: the person who asked, else the account the run is billed to (an
@@ -1993,7 +1993,7 @@ export async function execTool(
   /* a read of another canvas goes only where the person the run works for can look */
   const elsewhere = checked.ok ? canvasReadElsewhere(block.name, block.input, canvasId) : undefined
   const reader = readerOf(runState)
-  const outOfReach = !!elsewhere && !(reader && canReadCanvas(reader, elsewhere))
+  const outOfReach = !!elsewhere && !(reader && (await canReadCanvas(reader, elsewhere)))
   /* one tool call is one operation, as over MCP: a work budget of its own (server/workBudget.ts) */
   const answered = !checked.ok
     ? fail(checked.error)
@@ -2612,10 +2612,10 @@ async function runResidentTool(
         const frame = store.getFrame(input.frame_id)
         if (!frame || frame.canvasId !== canvasId) return fail('no such frame on this canvas')
         const requester = runState.requesterId
-        if (!requester || !canEditCanvas(requester, canvasId))
+        if (!requester || !(await canEditCanvas(requester, canvasId)))
           return fail('approval is set for the person who asked, and nobody who can edit this canvas asked')
         const approving = store.getCanvas(canvasId)
-        if (!approving || !canApproveCanvas(requester, approving))
+        if (!approving || !(await canApproveCanvas(requester, approving)))
           return fail(
             'only approvers may approve frames in this folder, and the person who asked is not one: ask an approver to sign it off',
           )
@@ -2774,16 +2774,23 @@ async function runResidentTool(
         const canvas = store.getCanvas(canvasId)
         if (!canvas) return fail('canvas not found')
         const reader = readerOf(runState)
+        /* the canvases a tool reads are decided from this server's copy, the reader's access read
+           once; one it changes is asked of the database as it is reached */
+        const readerRoles = reader ? await canvasRoles(reader) : undefined
+        const may = (roles: typeof readerRoles, id: string, need: CanvasRole) => {
+          const other = store.getCanvas(id)
+          return !!other && roleAllows(roles?.role(other), need)
+        }
         const outcome = await runComponentTool(block.name, block.input as Record<string, unknown>, {
           canvas,
           actor,
           /* libraries are read as the person who asked: their canvases, and no one else's */
-          canRead: (id) => id === canvasId || (!!reader && canReadCanvas(reader, id)),
+          canRead: (id) => id === canvasId || may(readerRoles, id, 'view'),
           /* other canvases are changed only where the person who asked may edit: a run nobody
              asked for (an automation, billed to its payer) changes none of them */
-          canEdit: (id) => id === canvasId || (!!runState.requesterId && canEditCanvas(runState.requesterId, id)),
-          readableCanvases: () =>
-            reader ? canvasesFor(reader).flatMap((meta) => store.getCanvas(meta.id) ?? []) : [canvas],
+          canEdit: async (id) =>
+            id === canvasId || (!!runState.requesterId && (await canEditCanvas(runState.requesterId, id))),
+          readableCanvases: () => readerRoles?.held() ?? [canvas],
           /* publishing is the requester's to do; a run nobody asked for publishes only where everyone may */
           userId: runState.requesterId,
           surface: 'resident',

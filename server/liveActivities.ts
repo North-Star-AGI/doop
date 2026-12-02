@@ -4,7 +4,8 @@ import { z } from 'zod'
 import { db } from './db/index.ts'
 import { liveActivities, liveActivityStarters } from './db/schema.ts'
 import { store } from './store.ts'
-import { hasDurableCanvasAccess } from './access.ts'
+import { canvasRoles, hasDurableCanvasAccess } from './access.ts'
+import { roleAllows } from '../shared/canvasRole.ts'
 import { canvasesWithOpenTasks, tasksOf } from './actions.ts'
 import { agentActivityState } from '../shared/agentActivity.ts'
 import { apnsConfigured, sendLiveActivityPush } from './apns.ts'
@@ -68,7 +69,7 @@ liveActivitiesRouter.put('/:id', async (req, res) => {
   if (!parsed.success || !/^[\w-]{1,100}$/.test(req.params.id))
     return res.status(400).json({ error: 'invalid activity registration' })
   const canvas = store.getCanvas(parsed.data.canvasId)
-  if (!canvas || !hasDurableCanvasAccess(req.user!.id, canvas))
+  if (!canvas || !(await hasDurableCanvasAccess(req.user!.id, canvas)))
     return res.status(403).json({ error: 'canvas membership required' })
   if (!apnsConfigured())
     return res.status(503).json({ error: 'Live Activity push delivery is not configured on this server' })
@@ -155,7 +156,7 @@ export async function deliverLiveActivities(send = sendLiveActivityPush) {
     const rows = await db.select().from(liveActivities)
     await forEachBounded(rows, DELIVERY_CONCURRENCY, deadline, async (row) => {
       const canvas = store.getCanvas(row.canvasId)
-      const permitted = canvas && hasDurableCanvasAccess(row.userId, canvas)
+      const permitted = canvas && (await hasDurableCanvasAccess(row.userId, canvas))
       const state = permitted ? agentActivityState(canvas.name, await tasksOf(canvas.id)) : null
       const ended = !state || (state.phase !== 'working' && state.phase !== 'queued')
       // Revocations send no private canvas/task content; then discard the token.
@@ -230,12 +231,17 @@ async function startLiveActivities(send: typeof sendLiveActivityPush, deadline: 
   }
   const now = Math.floor(Date.now() / 1000)
   await forEachBounded(starters, DELIVERY_CONCURRENCY, deadline, async (device) => {
+    /* the device's person's access, read once for every canvas */
+    const { durable } = await canvasRoles(device.userId)
     for (const canvas of canvases) {
-      if (!hasDurableCanvasAccess(device.userId, canvas)) continue
+      if (!roleAllows(durable(canvas), 'edit')) continue
       const state = await stateOf(canvas)
       if (!state || (state.phase !== 'working' && state.phase !== 'queued')) continue
       const key = `${device.userId}/${canvas.id}`
       if (covered.has(key) || announced.get(`${device.token}/${canvas.id}`) === state.startedAt) continue
+      /* the list above was read once; each push is checked again right before it goes, as an
+         earlier push may have taken long enough for access to change */
+      if (!(await hasDurableCanvasAccess(device.userId, canvas))) continue
       const aps = {
         timestamp: now,
         event: 'start',

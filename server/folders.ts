@@ -3,6 +3,7 @@ import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
 import * as t from './db/schema.ts'
 import { afterCommit, recordUndo } from './journal.ts'
+import { accessWrite } from './accessReads.ts'
 import {
   MAX_FOLDER_DEPTH,
   higherFolderRole,
@@ -26,12 +27,12 @@ import {
  * follows its top-level folder. This module knows nothing of workspace roles;
  * owners and admins are server/access.ts's business.
  *
- * A write that can take access away (a folder's access, a grant, a group
- * member leaving, a group going) is saved before memory changes and before it
- * answers, as a workspace member's removal is (server/workspaces.ts
- * removeMember): one that only reached memory would come back at the next
- * restart. The database refusing it changes nothing and the caller hears so.
- * Adds and renames are written through once the operation commits.
+ * Every write that changes who sees what (a folder made or deleted, its access,
+ * a grant, a group made or gone, a member in or out of one) is stored before
+ * memory changes and before it answers (accessReads.ts `accessWrite`): access is
+ * read from the database, and the database refusing it changes nothing, the
+ * caller hearing AccessNotSaved. Renames are written through once the operation
+ * commits.
  */
 
 export interface FolderRecord {
@@ -70,6 +71,7 @@ const groupMembers = new Map<string, Set<string>>()
 /** user id -> the groups they are in */
 const groupsByUser = new Map<string, Set<string>>()
 
+/* a rename, written through once the operation commits and not awaited */
 function swallow(p: Promise<unknown>) {
   p.catch((err) => console.error('[folders] write failed', err))
 }
@@ -84,9 +86,10 @@ export function onAccessChanged(listener: (workspaceId: string) => void) {
   accessListener = listener
 }
 
-/** Tell the rooms and dashboards of a workspace, once the change commits. */
+/** Tell the rooms and dashboards of a workspace: at once, since the change is stored already and
+ *  stays whatever the rest of the operation does. */
 export function accessChanged(workspaceId: string) {
-  afterCommit(() => accessListener(workspaceId), `folders-access:${workspaceId}`)
+  accessListener(workspaceId)
 }
 
 export async function hydrateFolders(): Promise<void> {
@@ -212,7 +215,12 @@ export function groupMemberIds(groupId: string): string[] {
 
 /* ---- folder writes ---- */
 
-export function createFolder(workspaceId: string, name: string, parentId: string | null, by: string): FolderRecord {
+export async function createFolder(
+  workspaceId: string,
+  name: string,
+  parentId: string | null,
+  by: string,
+): Promise<FolderRecord> {
   const now = Date.now()
   const folder: FolderRecord = {
     id: nanoid(10),
@@ -224,11 +232,8 @@ export function createFolder(workspaceId: string, name: string, parentId: string
     createdAt: now,
     updatedAt: now,
   }
+  await accessWrite(db.insert(t.folders).values({ ...folder, access: storedAccess(folder.access) }))
   folderRecords.set(folder.id, folder)
-  recordUndo(() => {
-    if (folderRecords.get(folder.id) === folder) folderRecords.delete(folder.id)
-  })
-  afterCommit(() => swallow(db.insert(t.folders).values({ ...folder, access: storedAccess(folder.access) })))
   return folder
 }
 
@@ -249,10 +254,12 @@ export function renameFolder(folder: FolderRecord, name: string) {
 /** Saved before it answers: see the header. */
 export async function setFolderAccess(folder: FolderRecord, access: FolderAccess): Promise<void> {
   const updatedAt = Date.now()
-  await db
-    .update(t.folders)
-    .set({ access: storedAccess(access), updatedAt })
-    .where(eq(t.folders.id, folder.id))
+  await accessWrite(
+    db
+      .update(t.folders)
+      .set({ access: storedAccess(access), updatedAt })
+      .where(eq(t.folders.id, folder.id)),
+  )
   folder.access = access
   folder.updatedAt = updatedAt
   accessChanged(folder.workspaceId)
@@ -260,22 +267,15 @@ export async function setFolderAccess(folder: FolderRecord, access: FolderAccess
 
 /** Remove an empty folder (the caller checks it holds no canvases or subfolders)
  *  with its grants. */
-export function deleteFolder(folder: FolderRecord) {
-  const kept = grants.get(folder.id)
+export async function deleteFolder(folder: FolderRecord): Promise<void> {
+  await accessWrite(
+    db.transaction(async (tx) => {
+      await tx.delete(t.folderGrants).where(eq(t.folderGrants.folderId, folder.id))
+      await tx.delete(t.folders).where(eq(t.folders.id, folder.id))
+    }),
+  )
   folderRecords.delete(folder.id)
   grants.delete(folder.id)
-  recordUndo(() => {
-    folderRecords.set(folder.id, folder)
-    if (kept) grants.set(folder.id, kept)
-  })
-  afterCommit(() =>
-    swallow(
-      db.transaction(async (tx) => {
-        await tx.delete(t.folderGrants).where(eq(t.folderGrants.folderId, folder.id))
-        await tx.delete(t.folders).where(eq(t.folders.id, folder.id))
-      }),
-    ),
-  )
   accessChanged(folder.workspaceId)
 }
 
@@ -287,23 +287,25 @@ export async function setGrant(
   role: FolderRole | null,
   by: string,
 ): Promise<void> {
-  await (role
-    ? db
-        .insert(t.folderGrants)
-        .values({ folderId: folder.id, ...principal, role, addedBy: by, addedAt: Date.now() })
-        .onConflictDoUpdate({
-          target: [t.folderGrants.folderId, t.folderGrants.principalType, t.folderGrants.principalId],
-          set: { role },
-        })
-    : db
-        .delete(t.folderGrants)
-        .where(
-          and(
-            eq(t.folderGrants.folderId, folder.id),
-            eq(t.folderGrants.principalType, principal.principalType),
-            eq(t.folderGrants.principalId, principal.principalId),
+  await accessWrite(
+    role
+      ? db
+          .insert(t.folderGrants)
+          .values({ folderId: folder.id, ...principal, role, addedBy: by, addedAt: Date.now() })
+          .onConflictDoUpdate({
+            target: [t.folderGrants.folderId, t.folderGrants.principalType, t.folderGrants.principalId],
+            set: { role },
+          })
+      : db
+          .delete(t.folderGrants)
+          .where(
+            and(
+              eq(t.folderGrants.folderId, folder.id),
+              eq(t.folderGrants.principalType, principal.principalType),
+              eq(t.folderGrants.principalId, principal.principalId),
+            ),
           ),
-        ))
+  )
   const key = grantKey(principal.principalType, principal.principalId)
   if (role) grantsOf(folder.id).set(key, { ...principal, role })
   else grants.get(folder.id)?.delete(key)
@@ -312,14 +314,11 @@ export async function setGrant(
 
 /* ---- group writes ---- */
 
-export function createGroup(workspaceId: string, name: string, by: string): GroupRecord {
+export async function createGroup(workspaceId: string, name: string, by: string): Promise<GroupRecord> {
   const now = Date.now()
   const group: GroupRecord = { id: nanoid(10), workspaceId, name, createdBy: by, createdAt: now, updatedAt: now }
+  await accessWrite(db.insert(t.userGroups).values(group))
   groupRecords.set(group.id, group)
-  recordUndo(() => {
-    if (groupRecords.get(group.id) === group) groupRecords.delete(group.id)
-  })
-  afterCommit(() => swallow(db.insert(t.userGroups).values(group)))
   return group
 }
 
@@ -335,13 +334,15 @@ export function renameGroup(group: GroupRecord, name: string) {
 /** A group goes, and with it every folder grant that named it. Saved before it
  *  answers: see the header. */
 export async function deleteGroup(group: GroupRecord): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx
-      .delete(t.folderGrants)
-      .where(and(eq(t.folderGrants.principalType, 'group'), eq(t.folderGrants.principalId, group.id)))
-    await tx.delete(t.userGroupMembers).where(eq(t.userGroupMembers.groupId, group.id))
-    await tx.delete(t.userGroups).where(eq(t.userGroups.id, group.id))
-  })
+  await accessWrite(
+    db.transaction(async (tx) => {
+      await tx
+        .delete(t.folderGrants)
+        .where(and(eq(t.folderGrants.principalType, 'group'), eq(t.folderGrants.principalId, group.id)))
+      await tx.delete(t.userGroupMembers).where(eq(t.userGroupMembers.groupId, group.id))
+      await tx.delete(t.userGroups).where(eq(t.userGroups.id, group.id))
+    }),
+  )
   for (const userId of groupMemberIds(group.id)) unindexMember(group.id, userId)
   for (const map of grants.values()) map.delete(grantKey('group', group.id))
   groupMembers.delete(group.id)
@@ -350,16 +351,15 @@ export async function deleteGroup(group: GroupRecord): Promise<void> {
 }
 
 /** Add a workspace member to a group; false when they are in it already. */
-export function addGroupMember(group: GroupRecord, userId: string, by: string): boolean {
+export async function addGroupMember(group: GroupRecord, userId: string, by: string): Promise<boolean> {
   if (groupMembers.get(group.id)?.has(userId)) return false
-  indexMember(group.id, userId)
-  recordUndo(() => unindexMember(group.id, userId))
-  const addedAt = Date.now()
-  afterCommit(() =>
-    swallow(
-      db.insert(t.userGroupMembers).values({ groupId: group.id, userId, addedBy: by, addedAt }).onConflictDoNothing(),
-    ),
+  await accessWrite(
+    db
+      .insert(t.userGroupMembers)
+      .values({ groupId: group.id, userId, addedBy: by, addedAt: Date.now() })
+      .onConflictDoNothing(),
   )
+  indexMember(group.id, userId)
   accessChanged(group.workspaceId)
   return true
 }
@@ -368,9 +368,11 @@ export function addGroupMember(group: GroupRecord, userId: string, by: string): 
  *  answers: see the header. */
 export async function removeGroupMember(group: GroupRecord, userId: string): Promise<boolean> {
   if (!groupMembers.get(group.id)?.has(userId)) return false
-  await db
-    .delete(t.userGroupMembers)
-    .where(and(eq(t.userGroupMembers.groupId, group.id), eq(t.userGroupMembers.userId, userId)))
+  await accessWrite(
+    db
+      .delete(t.userGroupMembers)
+      .where(and(eq(t.userGroupMembers.groupId, group.id), eq(t.userGroupMembers.userId, userId))),
+  )
   unindexMember(group.id, userId)
   accessChanged(group.workspaceId)
   return true
@@ -387,22 +389,24 @@ export async function dropMember(workspaceId: string, userId: string): Promise<v
     .filter((id) => groupMembers.get(id)?.has(userId))
   const folderIds = foldersIn(workspaceId).map((f) => f.id)
   /* the rows first: if they cannot be deleted memory still has them, and the removal can be tried again */
-  await db.transaction(async (tx) => {
-    if (groupIds.length)
-      await tx
-        .delete(t.userGroupMembers)
-        .where(and(inArray(t.userGroupMembers.groupId, groupIds), eq(t.userGroupMembers.userId, userId)))
-    if (folderIds.length)
-      await tx
-        .delete(t.folderGrants)
-        .where(
-          and(
-            inArray(t.folderGrants.folderId, folderIds),
-            eq(t.folderGrants.principalType, 'user'),
-            eq(t.folderGrants.principalId, userId),
-          ),
-        )
-  })
+  await accessWrite(
+    db.transaction(async (tx) => {
+      if (groupIds.length)
+        await tx
+          .delete(t.userGroupMembers)
+          .where(and(inArray(t.userGroupMembers.groupId, groupIds), eq(t.userGroupMembers.userId, userId)))
+      if (folderIds.length)
+        await tx
+          .delete(t.folderGrants)
+          .where(
+            and(
+              inArray(t.folderGrants.folderId, folderIds),
+              eq(t.folderGrants.principalType, 'user'),
+              eq(t.folderGrants.principalId, userId),
+            ),
+          )
+    }),
+  )
   for (const id of groupIds) unindexMember(id, userId)
   for (const id of folderIds) grants.get(id)?.delete(grantKey('user', userId))
 }

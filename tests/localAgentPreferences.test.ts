@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
 }))
 vi.mock('../server/auth.ts', () => ({ isBanned: async () => false }))
 vi.mock('../server/resident.ts', () => ({ onFeedback: mocks.wake }))
-vi.mock('../server/access.ts', () => ({ canEditCanvas: () => true }))
+vi.mock('../server/access.ts', () => ({ canEditCanvas: () => true, canvasRoles: async () => ({ role: () => 'edit' }) }))
 /* the table says which canvases have work waiting: here, every one */
 vi.mock('../server/actions.ts', () => ({ canvasesWithWaitingWork: async (ids: string[]) => ids }))
 vi.mock('../server/store.ts', () => ({ store: { canvases: new Map([['canvas', { id: 'canvas' }]]) } }))

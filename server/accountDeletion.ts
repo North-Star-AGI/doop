@@ -1,5 +1,7 @@
 import { eq } from 'drizzle-orm'
+import { accessWrite } from './accessReads.ts'
 import { db } from './db/index.ts'
+import { deleteCanvasRow } from './db/persist.ts'
 import { linearOAuthStates, liveActivities, liveActivityStarters, slackOAuthStates } from './db/schema.ts'
 import { forgetLibrary } from './componentLibrary.ts'
 import { dropPersonalAgents } from './customAgents.ts'
@@ -24,14 +26,16 @@ export async function purgeUserData(userId: string): Promise<{ deletedCanvases: 
   await db.delete(slackOAuthStates).where(eq(slackOAuthStates.userId, userId))
   await db.delete(linearOAuthStates).where(eq(linearOAuthStates.userId, userId))
   let deletedCanvases = 0
-  for (const canvas of store.allCanvases()) {
+  for (const canvas of [...store.allCanvases()]) {
     const others = (canvas.memberIds ?? []).filter((id) => id !== userId)
     if (canvas.ownerId === userId && others.length === 0 && !canvas.workspaceId) {
+      /* its row and invites first, awaited, as every canvas deletion (actions.deleteCanvas) */
+      await accessWrite(deleteCanvasRow(canvas.id))
       store.deleteCanvas(canvas.id)
       forgetLibrary(canvas.id)
       deletedCanvases += 1
     } else if (canvas.memberIds?.includes(userId)) {
-      store.removeMember(canvas.id, userId)
+      await store.removeMember(canvas.id, userId)
     }
   }
   for (const workspaceId of workspaceIdsFor(userId)) await leaveWorkspace(workspaceId, userId)

@@ -154,7 +154,7 @@ adminRouter.post('/workspaces/:id/members', async (req, res) => {
     : []
   if (!user) return res.status(404).json({ error: 'account not found' })
   if (user.banned) return res.status(409).json({ error: 'account is banned' })
-  if (!workspaces.addMember(ws.id, user.id, role, req.user!.id))
+  if (!(await workspaces.addMember(ws.id, user.id, role, req.user!.id)))
     return res.status(409).json({ error: 'already a member' })
   res.json({ ok: true })
 })

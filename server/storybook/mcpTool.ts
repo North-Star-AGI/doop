@@ -127,7 +127,7 @@ export function registerStorybookMcpTools(server: McpServer, helpers: McpToolHel
       },
     },
     async ({ canvas_id, url }) => {
-      if (!canvasFor(canvas_id, 'edit')) return noCanvas(canvas_id)
+      if (!(await canvasFor(canvas_id, 'edit'))) return noCanvas(canvas_id)
       try {
         if (!helpers.takeImportSlot(ownerId ?? canvas_id)) return err('import rate limit — wait a minute')
         const { base, components } = await readStorybook(url)
@@ -180,7 +180,7 @@ export function registerStorybookMcpTools(server: McpServer, helpers: McpToolHel
       },
     },
     async ({ canvas_id, url, components, job_id, captures, agent_name }) => {
-      if (!canvasFor(canvas_id, 'edit')) return noCanvas(canvas_id)
+      if (!(await canvasFor(canvas_id, 'edit'))) return noCanvas(canvas_id)
       if (job_id) {
         const job = jobById(canvas_id, job_id)
         if (!job) return err(`no Storybook import ${job_id} on this canvas (finished imports are kept 30 minutes)`)
@@ -238,7 +238,7 @@ export function registerStorybookMcpTools(server: McpServer, helpers: McpToolHel
       },
     },
     async ({ canvas_id, url, agent_name }) => {
-      if (!canvasFor(canvas_id, 'edit')) return noCanvas(canvas_id)
+      if (!(await canvasFor(canvas_id, 'edit'))) return noCanvas(canvas_id)
       if (!ownerId) return err('syncing needs a signed-in account')
       try {
         const sources = await sourcesOf(canvas_id)

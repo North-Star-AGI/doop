@@ -9,6 +9,8 @@ import type { AgentTurnRequest } from '../server/agentModel.ts'
    API path and on the Claude Plan's desktop harness, which learns it from tool results. */
 const mocks = vi.hoisted(() => ({ pickModel: vi.fn() }))
 
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
 vi.mock('../server/db/persist.ts', () => ({
   readTasks: async () => ({ tasks: [], feedback: [] }),
   refreshAssetRefs: () => {},

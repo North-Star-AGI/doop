@@ -27,7 +27,12 @@ vi.mock('../server/actions.ts', () => ({
   tasksOf: async (canvasId: string) => rig.getTasks(canvasId),
   canvasesWithOpenTasks: async () => new Set(rig.allCanvases().map((c) => c.id)),
 }))
-vi.mock('../server/access.ts', () => ({ hasDurableCanvasAccess: rig.allowed }))
+vi.mock('../server/access.ts', () => ({
+  hasDurableCanvasAccess: rig.allowed,
+  canvasRoles: async (userId: string) => ({
+    durable: (canvas: unknown) => (rig.allowed(userId, canvas) ? 'edit' : null),
+  }),
+}))
 vi.mock('../server/apns.ts', () => ({ apnsConfigured: () => true, sendLiveActivityPush: vi.fn() }))
 import { deliverLiveActivities, liveActivitiesRouter, resetLiveActivityStarts } from '../server/liveActivities.ts'
 

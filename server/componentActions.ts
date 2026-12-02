@@ -1991,8 +1991,9 @@ export const unpublishFromLibrary = atomic(function unpublishFromLibrary(
 /* ---- update everywhere: the one way a publication is pushed ---- */
 
 export interface LibraryUpdateOptions {
-  /** may the acting account change that canvas? one it may not is skipped and reported */
-  canEdit: (canvasId: string) => boolean
+  /** may the acting account change that canvas? one it may not is skipped and reported. Asked
+   *  as each canvas is reached, so access lost during the walk counts */
+  canEdit: (canvasId: string) => boolean | Promise<boolean>
   /** may it open that canvas? one it may not is reported without its id and name */
   canRead: (canvasId: string) => boolean
   /** who is acting: where a workspace keeps publishing to its owner and admins,
