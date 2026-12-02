@@ -14,7 +14,7 @@ updates:
       - /desktop
     schedule:
       interval: weekly
-      day: monday
+      day: sunday
     open-pull-requests-limit: 10
     commit-message:
       prefix: chore
@@ -40,7 +40,7 @@ updates:
       - /ios/BlitzKit/rust
     schedule:
       interval: weekly
-      day: monday
+      day: sunday
     open-pull-requests-limit: 5
     commit-message:
       prefix: chore
@@ -55,7 +55,7 @@ updates:
     directory: /ios
     schedule:
       interval: weekly
-      day: monday
+      day: sunday
     open-pull-requests-limit: 5
     commit-message:
       prefix: chore
@@ -68,7 +68,7 @@ updates:
     directory: /android
     schedule:
       interval: weekly
-      day: monday
+      day: sunday
     open-pull-requests-limit: 5
     commit-message:
       prefix: chore
@@ -84,7 +84,7 @@ updates:
       - /.github/actions/setup-desktop
     schedule:
       interval: weekly
-      day: monday
+      day: sunday
     commit-message:
       prefix: ci
       include: scope
