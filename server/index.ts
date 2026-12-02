@@ -285,10 +285,25 @@ const requestsInFlight = new Set<http.ServerResponse>()
 const openRequests = () =>
   [...requestsInFlight].filter(
     (res) => !(res.req.method === 'GET' && String(res.getHeader('content-type') ?? '').includes('text/event-stream')),
-  ).length
+  )
+/* what each open request is, for the log line when the limit runs out: its method and the route it
+   matched, as written (`/api/live-activities/push-to-start/:token`), never the path it was sent to,
+   which can carry a token. One that matched no route yet is named by its first path segment. */
+const nameRequests = (open: http.ServerResponse[]) =>
+  open
+    .map((res) => {
+      const req = res.req as express.Request
+      const route: unknown = req.route?.path
+      const where =
+        typeof route === 'string'
+          ? `${req.baseUrl ?? ''}${route}`
+          : `/${(req.originalUrl ?? '').split(/[/?]/)[1] ?? ''}…`
+      return `${req.method} ${where}`
+    })
+    .join(', ')
 const requestsFinished = () =>
   new Promise<void>((resolve) => {
-    const check = () => (openRequests() ? setTimeout(check, 50) : resolve())
+    const check = () => (openRequests().length ? setTimeout(check, 50) : resolve())
     check()
   })
 const describeWrites = (w: ReturnType<typeof persist.pendingWrites>) =>
@@ -298,8 +313,9 @@ function shutDown(): void {
   shuttingDown = true
   const started = Date.now()
   setTimeout(() => {
+    const open = openRequests()
     console.log(
-      `[shutdown] the ${env.SHUTDOWN_LIMIT_MS} ms limit ran out; ${openRequests()} requests open, not stored: ${describeWrites(persist.pendingWrites())}`,
+      `[shutdown] the ${env.SHUTDOWN_LIMIT_MS} ms limit ran out; ${open.length} requests open${open.length ? ` (${nameRequests(open)})` : ''}, not stored: ${describeWrites(persist.pendingWrites())}`,
     )
     process.exit(0)
   }, env.SHUTDOWN_LIMIT_MS)
