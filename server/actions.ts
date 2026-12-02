@@ -227,50 +227,26 @@ function dropKey<K, V>(map: Map<K, V>, key: K) {
   })
 }
 
-/** Fill the log maps from the database at boot. */
+/** Fill the log maps from the database at boot. Tasks and feedback are not among them: each
+ *  canvas's are read when it opens (`loadTasks`); given here, they are those canvases' whole
+ *  logs (a test's fixture). */
 export function hydrateLogs(data: {
-  tasks: Map<string, AgentTask[]>
-  feedback: Map<string, TaskFeedback[]>
+  tasks?: Map<string, AgentTask[]>
+  feedback?: Map<string, TaskFeedback[]>
   decisions: Map<string, DesignDecision[]>
   proposals: Map<string, MemoryProposal[]>
 }) {
-  for (const [canvasId, list] of data.tasks) taskLog.set(canvasId, list)
-  for (const [canvasId, list] of data.feedback) feedbackLog.set(canvasId, list)
+  const now = Date.now()
+  for (const [canvasId, list] of data.tasks ?? []) {
+    taskLog.set(canvasId, list)
+    tasksUsed.set(canvasId, now)
+  }
+  for (const [canvasId, list] of data.feedback ?? []) {
+    feedbackLog.set(canvasId, list)
+    tasksUsed.set(canvasId, now)
+  }
   for (const [canvasId, list] of data.decisions) decisionLog.set(canvasId, list)
   for (const [canvasId, list] of data.proposals) proposalLog.set(canvasId, list)
-  failInterruptedWork()
-}
-
-/** Work that was mid-flight when the process last died (deploy, crash,
- *  dev restart): no agent will ever finish it, so at boot it becomes a
- *  visible, retryable failure instead of sitting "in progress" forever. */
-function failInterruptedWork() {
-  const reason = 'Interrupted by a server restart. Retry when you are ready.'
-  const now = Date.now()
-  for (const [canvasId, list] of taskLog) {
-    for (const t of list) {
-      if (t.endedAt || t.failedAt || !t.agentName) continue
-      if (t.queuedBy) {
-        /* a claimed card whose run died — retryable */
-        t.failedAt = now
-        t.failureReason = reason
-      } else {
-        /* a live status row from the dead process — just close it out */
-        t.endedAt = now
-      }
-      persist.saveTask(canvasId, t)
-    }
-  }
-  for (const [, list] of feedbackLog) {
-    for (const f of list) {
-      if (f.deliveredAt && !f.completedAt && !f.failedAt) {
-        f.failedAt = now
-        f.failureReason = reason
-        persist.saveFeedback(f)
-      }
-    }
-  }
-  /* comments an agent was answering are failed in the table at boot (persist.hydrate) */
 }
 
 /** One line of a canvas's activity: stored, and sent to its room, once the operation commits.
@@ -352,7 +328,7 @@ function stageAgent(task: AgentTask, roster: Roster): string {
 }
 
 /** Distinct resident agents with work waiting, in the order work arrived. */
-export function pendingWorkAgents(canvasId: string): string[] {
+function pendingWorkAgentsNow(canvasId: string): string[] {
   const names: string[] = []
   const add = (name: string) => {
     if (!names.includes(name)) names.push(name)
@@ -375,6 +351,25 @@ export function pendingWorkAgents(canvasId: string): string[] {
       add(addressee(c.targetAgent, roster) ?? DEFAULT_ROLE_NAME)
   }
   return names
+}
+
+/** Of these canvases, the ones where a resident agent may find work: a card, feedback or an agent
+ *  comment waiting in the table, or work in memory. Asked without opening them. */
+export async function canvasesWithWaitingWork(canvasIds: readonly string[]): Promise<string[]> {
+  const waiting = await Promise.all([
+    persist.canvasesWithWaitingCards(canvasIds),
+    persist.canvasesWithWaitingFeedback(canvasIds),
+    persist.canvasesWithWaitingComments(canvasIds),
+  ])
+  return canvasIds.filter((id) => waiting.some((set) => set.has(id)) || pendingWorkAgentsNow(id).length > 0)
+}
+
+/** Canvases with an unfinished task, in the table or in memory: what a Live Activity follows. */
+export async function canvasesWithOpenTasks(): Promise<Set<string>> {
+  const open = await persist.canvasesWithOpenTasks()
+  for (const [canvasId, list] of taskLog)
+    if (list.some((t) => t.endedAt == null && t.failedAt == null)) open.add(canvasId)
+  return open
 }
 
 /** The oldest claimable item's requester and the connection it asked for. */
@@ -413,7 +408,7 @@ function feedbackRunner(f: TaskFeedback): RunnerPick | undefined {
  * usable model this sweep, so one stalled requester never blocks everyone
  * behind them.
  */
-export function nextWork(canvasId: string, agentName: string, skip?: ReadonlySet<string>): NextWork | undefined {
+function nextWorkNow(canvasId: string, agentName: string, skip?: ReadonlySet<string>): NextWork | undefined {
   return oldestWork(canvasId, agentName, (work) => !!skip?.has(work.key))
 }
 
@@ -470,7 +465,7 @@ function feedbackFor(f: TaskFeedback, agent: Pick<Actor, 'name' | 'agentKey'>, r
 
 /** The requester behind the oldest work, for callers that bill but do not
  *  run; `skip` holds requesters (not work keys) who cannot pay. */
-export function nextWorkPayer(canvasId: string, agentName: string, skip?: ReadonlySet<string>): string | undefined {
+function nextWorkPayerNow(canvasId: string, agentName: string, skip?: ReadonlySet<string>): string | undefined {
   return oldestWork(canvasId, agentName, (work) => !!skip?.has(work.payer))?.payer
 }
 
@@ -482,15 +477,135 @@ export function nextWorkPayer(canvasId: string, agentName: string, skip?: Readon
 
 const taskLog = new Map<string, AgentTask[]>() // canvasId -> tasks (newest first)
 
-export function getTasks(canvasId: string): AgentTask[] {
+/* A canvas's tasks and feedback are in memory while it is open: read when something first opens
+   it (`loadTasks`, through store.loadContent) or first asks for them, changed there and written
+   through, and dropped once it has been left alone (`evictTasks`). Changing an open canvas's never
+   waits on the database. Other modules reach them only through the exports at the end of this
+   file, each of which loads them first (`onTasks`); the `…Now` functions here assume they are
+   loaded and are never exported. */
+
+/** canvases whose tasks and feedback are in memory -> when something last asked for them */
+const tasksUsed = new Map<string, number>()
+const tasksReading = new Map<string, Promise<void>>()
+
+/** The canvas's tasks and feedback in memory: read from the database the first time, shared
+ *  by concurrent calls, kept until the canvas is left alone. Undefined when they are in memory
+ *  already (which counts as asking for them), for a caller that goes on at once when it can. */
+function tasksGate(canvasId: string): Promise<void> | undefined {
+  if (tasksUsed.has(canvasId)) {
+    tasksUsed.set(canvasId, Date.now())
+    return undefined
+  }
+  if (!store.getCanvas(canvasId)) return undefined
+  let reading = tasksReading.get(canvasId)
+  if (!reading) {
+    reading = persist
+      .readTasks(canvasId)
+      .then((read) => {
+        if (!tasksUsed.has(canvasId) && store.getCanvas(canvasId)) takeTasks(canvasId, read)
+      })
+      .finally(() => tasksReading.delete(canvasId))
+    tasksReading.set(canvasId, reading)
+  }
+  return reading
+}
+
+function loadTasks(canvasId: string): Promise<void> {
+  return tasksGate(canvasId) ?? Promise.resolve()
+}
+
+/** The tasks and feedback read for a canvas, joined to what memory gained meanwhile (a card
+ *  queued, a status posted before the read came back): those records stay the same objects,
+ *  since runs hold on to the cards they claimed, and the lists stay the same arrays. */
+function takeTasks(canvasId: string, read: { tasks: AgentTask[]; feedback: TaskFeedback[] }) {
+  const join = <T extends { id: string }>(log: Map<string, T[]>, stored: T[], at: (record: T) => number) => {
+    const list = log.get(canvasId) ?? []
+    const ids = new Set(list.map((record) => record.id))
+    const joined = [...list, ...stored.filter((record) => !ids.has(record.id))].sort((a, b) => at(b) - at(a))
+    list.length = 0
+    list.push(...joined)
+    log.set(canvasId, list)
+    return list
+  }
+  trimTaskLog(join(taskLog, read.tasks, (task) => task.startedAt))
+  join(feedbackLog, read.feedback, (feedback) => feedback.at).splice(FEEDBACK_LOG_CAP)
+  tasksUsed.set(canvasId, Date.now())
+}
+
+/** Drop the tasks and feedback of canvases `idle` passes (nobody has asked for them for a
+ *  while and nothing has the canvas open), unless one of their writes has not landed. One given
+ *  up is saved again from memory, which is its only copy, and the canvas waits for it. */
+function evictTasks(idle: (canvasId: string, usedAt: number) => boolean) {
+  for (const [canvasId, usedAt] of tasksUsed) {
+    if (store.getCanvas(canvasId) && !idle(canvasId, usedAt)) continue
+    if (store.getCanvas(canvasId) && persist.taskWritesPending(canvasId)) {
+      const lost = persist.lostTaskWrites(canvasId)
+      for (const task of tasksNow(canvasId)) if (lost.tasks.includes(task.id)) persist.saveTask(canvasId, task)
+      for (const feedback of feedbackNow(canvasId))
+        if (lost.feedback.includes(feedback.id)) persist.saveFeedback(feedback)
+      continue
+    }
+    taskLog.delete(canvasId)
+    feedbackLog.delete(canvasId)
+    tasksUsed.delete(canvasId)
+  }
+}
+
+/** How many canvases have their tasks in memory, for `/healthz/store`. */
+export function tasksInMemory(): number {
+  return tasksUsed.size
+}
+
+/** A canvas's tasks, newest first, as memory holds them (`loadTasks` first). */
+function tasksNow(canvasId: string): AgentTask[] {
   return taskLog.get(canvasId) ?? []
 }
 
-/** Which canvas a task lives on — routes that take a bare task id resolve it
- *  here so the canvas access check can run before mutating. */
-export function taskCanvasId(taskId: string): string | undefined {
-  for (const [canvasId, list] of taskLog) if (list.some((t) => t.id === taskId)) return canvasId
-  return undefined
+/** A canvas's tasks when they are in memory, else undefined. */
+function tasksIfLoaded(canvasId: string): AgentTask[] | undefined {
+  return tasksUsed.has(canvasId) ? tasksNow(canvasId) : undefined
+}
+
+/** An agent that worked on a canvas: the user whose token it connected under, and when it last
+ *  started a task there. */
+export interface CanvasAgent {
+  name: string
+  owner: string | undefined
+  lastAt: number
+}
+
+/** For the home list, per canvas: the agents that worked on it among its newest tasks, most
+ *  recent first, and its tasks that include every unfinished one. From memory for an open
+ *  canvas, from the table for the others, which stay closed. */
+export async function agentWorkOf(
+  canvasIds: readonly string[],
+): Promise<Map<string, { agents: CanvasAgent[]; active: AgentTask[] }>> {
+  const work = new Map<string, { agents: CanvasAgent[]; active: AgentTask[] }>()
+  const closed = canvasIds.filter((id) => !tasksUsed.has(id))
+  const stored = await persist.readTaskSummaries(closed)
+  for (const id of closed) work.set(id, { agents: [], active: stored.open.get(id) ?? [] })
+  for (const { canvasId, ...agent } of stored.agents.sort((a, b) => b.lastAt - a.lastAt)) {
+    const agents = work.get(canvasId)?.agents
+    if (agents && !agents.some((seen) => seen.name === agent.name)) agents.push(agent)
+  }
+  for (const id of canvasIds) {
+    const tasks = tasksIfLoaded(id)
+    if (!tasks) continue
+    const agents: CanvasAgent[] = []
+    for (const task of tasks) {
+      /* unclaimed board cards have no agent yet */
+      if (task.agentName && !agents.some((seen) => seen.name === task.agentName))
+        agents.push({ name: task.agentName, owner: task.owner, lastAt: task.startedAt })
+    }
+    work.set(id, { agents, active: tasks })
+  }
+  return work
+}
+
+/** A canvas's tasks, newest first, read from the table when the canvas is not open, without
+ *  opening it: for a look from outside the canvas (a Live Activity). */
+export async function tasksOf(canvasId: string): Promise<AgentTask[]> {
+  return tasksIfLoaded(canvasId) ?? (await persist.readTasks(canvasId)).tasks
 }
 
 /** Say what an agent is doing next to its face, without logging a task: for
@@ -504,7 +619,7 @@ export function narrateAgent(canvasId: string, actor: Actor, status: string) {
  *  `failed` is a status saying why a run stopped ("Hit a snag — waiting for
  *  a retry"): its row closes as a failure at once, so the clear at the end
  *  of the run cannot close it as done work. */
-export function setAgentStatus(canvasId: string, actor: Actor, status: string, options: { failed?: boolean } = {}) {
+function setAgentStatusNow(canvasId: string, actor: Actor, status: string, options: { failed?: boolean } = {}) {
   const clean = status.trim()
   agentTouch(canvasId, actor, undefined, clean || null)
 
@@ -557,7 +672,7 @@ export function setAgentStatus(canvasId: string, actor: Actor, status: string, o
 /** Open a task with `total` countable steps for `actor`. Unlike
  *  setAgentStatus, later updates rewrite this one task instead of closing it
  *  and opening another — forty steps are one job, not forty tasks. */
-export function startProgressTask(canvasId: string, actor: Actor, status: string, total: number): AgentTask {
+function startProgressTaskNow(canvasId: string, actor: Actor, status: string, total: number): AgentTask {
   const task: AgentTask = {
     id: nanoid(8),
     agentName: actor.name,
@@ -579,7 +694,7 @@ export function startProgressTask(canvasId: string, actor: Actor, status: string
 /** Move a progress task along: new wording, more steps done, or both. Also
  *  the job's heartbeat — presence would otherwise expire mid-import and fail
  *  the task as "disconnected". */
-export function advanceProgressTask(
+function advanceProgressTaskNow(
   canvasId: string,
   taskId: string,
   patch: { status?: string; done?: number; total?: number; frameId?: string },
@@ -606,7 +721,7 @@ function progressAgent(task: AgentTask) {
 }
 
 /** Close a progress task: done, or failed with the reason as its last word. */
-export function finishProgressTask(canvasId: string, taskId: string, outcome: { status: string; failed?: boolean }) {
+function finishProgressTaskNow(canvasId: string, taskId: string, outcome: { status: string; failed?: boolean }) {
   const task = (taskLog.get(canvasId) ?? []).find((t) => t.id === taskId)
   if (!task || task.endedAt) return
   const now = Date.now()
@@ -629,21 +744,15 @@ export function finishProgressTask(canvasId: string, taskId: string, outcome: { 
 /* ------------------------------------------------------------------ */
 
 const feedbackLog = new Map<string, TaskFeedback[]>() // canvasId -> entries (newest first)
+const FEEDBACK_LOG_CAP = 100
 
-export function getFeedback(canvasId: string): TaskFeedback[] {
+/** A canvas's feedback, newest first, as memory holds it (`loadTasks` first). */
+function feedbackNow(canvasId: string): TaskFeedback[] {
   return feedbackLog.get(canvasId) ?? []
 }
 
-/** Look a feedback entry up by id (it carries its canvasId) for access checks. */
-export function findFeedback(feedbackId: string): TaskFeedback | undefined {
-  for (const list of feedbackLog.values()) {
-    const fb = list.find((f) => f.id === feedbackId)
-    if (fb) return fb
-  }
-  return undefined
-}
-
-export function addTaskFeedback(
+function addTaskFeedbackNow(
+  canvasId: string,
   taskId: string,
   from: string,
   text: string,
@@ -651,42 +760,39 @@ export function addTaskFeedback(
 ): TaskFeedback | undefined {
   const clean = text.trim()
   if (!clean) return undefined
-  for (const [canvasId, tasks] of taskLog) {
-    const task = tasks.find((t) => t.id === taskId)
-    if (!task) continue
-    /* a reply goes back to the agent whose work it is about — unless that was
-       an outside agent, in which case it stays open to whoever shows up */
-    const target = roleByAgentName(task.agentName, canvasRoster(canvasId))?.name
-    const fb: TaskFeedback = {
-      id: nanoid(8),
-      taskId,
-      canvasId,
-      agentName: task.agentName,
-      ...(task.agentKey ? { agentKey: task.agentKey } : {}),
-      ...(target ? { targetAgent: target } : {}),
-      from,
-      ...(fromUserId ? { fromUserId } : {}),
-      ...(task.runner ? { runner: task.runner } : {}),
-      text: clean,
-      at: Date.now(),
-    }
-    prepend(feedbackLog, canvasId, fb)
-    stored.saveFeedback(fb)
-    broadcast(canvasId, { type: 'feedback', feedback: fb })
-    /* resident Doop agent picks feedback up instantly (no-op without an API
-       key). Dynamic import: resident depends on this module. Feedback on an
-       outside agent's work is that agent's for a minute: the residents hear
-       again when it is open to them. */
-    kickResident(canvasId)
-    if (fb.agentKey) afterCommit(() => setTimeout(() => kickResident(canvasId), OWNER_FIRST_MS).unref())
-    logActivity(
-      canvasId,
-      resolveActor({ name: from, kind: 'user' }),
-      `left feedback on ${task.agentName}’s task: “${clean}”`,
-    )
-    return fb
+  const task = tasksNow(canvasId).find((t) => t.id === taskId)
+  if (!task) return undefined
+  /* a reply goes back to the agent whose work it is about — unless that was
+     an outside agent, in which case it stays open to whoever shows up */
+  const target = roleByAgentName(task.agentName, canvasRoster(canvasId))?.name
+  const fb: TaskFeedback = {
+    id: nanoid(8),
+    taskId,
+    canvasId,
+    agentName: task.agentName,
+    ...(task.agentKey ? { agentKey: task.agentKey } : {}),
+    ...(target ? { targetAgent: target } : {}),
+    from,
+    ...(fromUserId ? { fromUserId } : {}),
+    ...(task.runner ? { runner: task.runner } : {}),
+    text: clean,
+    at: Date.now(),
   }
-  return undefined
+  prepend(feedbackLog, canvasId, fb)
+  stored.saveFeedback(fb)
+  broadcast(canvasId, { type: 'feedback', feedback: fb })
+  /* resident Doop agent picks feedback up instantly (no-op without an API
+     key). Dynamic import: resident depends on this module. Feedback on an
+     outside agent's work is that agent's for a minute: the residents hear
+     again when it is open to them. */
+  kickResident(canvasId)
+  if (fb.agentKey) afterCommit(() => setTimeout(() => kickResident(canvasId), OWNER_FIRST_MS).unref())
+  logActivity(
+    canvasId,
+    resolveActor({ name: from, kind: 'user' }),
+    `left feedback on ${task.agentName}’s task: “${clean}”`,
+  )
+  return fb
 }
 
 /** How long feedback on an outside agent's task waits for that agent before
@@ -702,7 +808,7 @@ function awaitingOwner(f: TaskFeedback, now: number): boolean {
 
 /** The feedback takeFeedbackFor would claim, left unclaimed: what read-only
  *  tools mention without assigning anything. */
-export function openFeedbackFor(
+function openFeedbackForNow(
   canvasId: string,
   agent: Pick<Actor, 'name' | 'agentKey'>,
   payer?: string,
@@ -724,7 +830,7 @@ export function openFeedbackFor(
  *  plus untargeted feedback — that part stays a canvas-level queue where the
  *  first identified agent call wins, after the agent whose work it is about
  *  has had first pick (OWNER_FIRST_MS). */
-export function takeFeedbackFor(
+function takeFeedbackForNow(
   canvasId: string,
   agent: Pick<Actor, 'name' | 'agentKey'>,
   payer?: string,
@@ -735,7 +841,7 @@ export function takeFeedbackFor(
 
 /** takeFeedbackFor for a resident run: the claim is marked in-process, which
  *  is what restart recovery fails as interrupted. */
-export function takeResidentFeedbackFor(
+function takeResidentFeedbackForNow(
   canvasId: string,
   agentName: string,
   payer?: string,
@@ -753,7 +859,7 @@ function claimFeedback(
   payer?: string,
   runner?: string,
 ): TaskFeedback[] {
-  const pending = openFeedbackFor(canvasId, agent, payer, runner)
+  const pending = openFeedbackForNow(canvasId, agent, payer, runner)
   for (const f of pending) {
     edit(f).deliveredAt = Date.now()
     f.claimedBy = agent.name
@@ -764,58 +870,54 @@ function claimFeedback(
   return pending
 }
 
-export function failTaskFeedback(feedbackId: string, reason: string): TaskFeedback | undefined {
-  for (const [canvasId, list] of feedbackLog) {
-    const feedback = list.find((f) => f.id === feedbackId)
-    if (!feedback) continue
-    edit(feedback).failedAt = Date.now()
-    feedback.failureReason = reason
-    stored.saveFeedback(feedback)
-    broadcast(canvasId, { type: 'feedback', feedback })
-    return feedback
-  }
-  return undefined
+/** A canvas's feedback entry, by id. */
+function feedbackOn(canvasId: string, feedbackId: string): TaskFeedback | undefined {
+  return feedbackLog.get(canvasId)?.find((f) => f.id === feedbackId)
 }
 
-export function completeTaskFeedback(feedbackId: string): TaskFeedback | undefined {
-  for (const [canvasId, list] of feedbackLog) {
-    const feedback = list.find((f) => f.id === feedbackId)
-    if (!feedback) continue
-    edit(feedback).completedAt = Date.now()
-    delete feedback.failedAt
-    delete feedback.failureReason
-    stored.saveFeedback(feedback)
-    broadcast(canvasId, { type: 'feedback', feedback })
-    /* addressed feedback is a settled design decision — capture it into Memory */
-    captureDecision(canvasId, {
-      text: feedback.text,
-      source: 'feedback',
-      from: feedback.from,
-      agentName: feedback.claimedBy,
-    })
-    return feedback
-  }
-  return undefined
+function failTaskFeedbackNow(canvasId: string, feedbackId: string, reason: string): TaskFeedback | undefined {
+  const feedback = feedbackOn(canvasId, feedbackId)
+  if (!feedback) return undefined
+  edit(feedback).failedAt = Date.now()
+  feedback.failureReason = reason
+  stored.saveFeedback(feedback)
+  broadcast(canvasId, { type: 'feedback', feedback })
+  return feedback
 }
 
-export function retryTaskFeedback(feedbackId: string, by: string): TaskFeedback | undefined {
-  for (const [canvasId, list] of feedbackLog) {
-    const feedback = list.find((f) => f.id === feedbackId)
-    if (!feedback) continue
-    if (!feedback.failedAt) return feedback
-    edit(feedback)
-    delete feedback.deliveredAt
-    delete feedback.claimedBy
-    delete feedback.completedAt
-    delete feedback.failedAt
-    delete feedback.failureReason
-    stored.saveFeedback(feedback)
-    broadcast(canvasId, { type: 'feedback', feedback })
-    logActivity(canvasId, resolveActor({ name: by, kind: 'user' }), 'retried agent feedback')
-    kickResident(canvasId)
-    return feedback
-  }
-  return undefined
+function completeTaskFeedbackNow(canvasId: string, feedbackId: string): TaskFeedback | undefined {
+  const feedback = feedbackOn(canvasId, feedbackId)
+  if (!feedback) return undefined
+  edit(feedback).completedAt = Date.now()
+  delete feedback.failedAt
+  delete feedback.failureReason
+  stored.saveFeedback(feedback)
+  broadcast(canvasId, { type: 'feedback', feedback })
+  /* addressed feedback is a settled design decision — capture it into Memory */
+  captureDecision(canvasId, {
+    text: feedback.text,
+    source: 'feedback',
+    from: feedback.from,
+    agentName: feedback.claimedBy,
+  })
+  return feedback
+}
+
+function retryTaskFeedbackNow(canvasId: string, feedbackId: string, by: string): TaskFeedback | undefined {
+  const feedback = feedbackOn(canvasId, feedbackId)
+  if (!feedback) return undefined
+  if (!feedback.failedAt) return feedback
+  edit(feedback)
+  delete feedback.deliveredAt
+  delete feedback.claimedBy
+  delete feedback.completedAt
+  delete feedback.failedAt
+  delete feedback.failureReason
+  stored.saveFeedback(feedback)
+  broadcast(canvasId, { type: 'feedback', feedback })
+  logActivity(canvasId, resolveActor({ name: by, kind: 'user' }), 'retried agent feedback')
+  kickResident(canvasId)
+  return feedback
 }
 
 /* ------------------------------------------------------------------ */
@@ -1606,7 +1708,7 @@ const MAX_REPLY_CHARS = 4000
 /** Keep a run's closing words on the cards and feedback it worked on: the
  *  agent's answer in the Agents tab's chat. A later stage of a pipeline card
  *  replaces its earlier stage's answer. */
-export function recordWorkReply(canvasId: string, work: { cardIds: string[]; feedbackIds: string[] }, text: string) {
+function recordWorkReplyNow(canvasId: string, work: { cardIds: string[]; feedbackIds: string[] }, text: string) {
   const clean = text.trim()
   if (!clean) return
   const reply = clean.length > MAX_REPLY_CHARS ? `${clean.slice(0, MAX_REPLY_CHARS - 1)}…` : clean
@@ -1625,7 +1727,7 @@ export function recordWorkReply(canvasId: string, work: { cardIds: string[]; fee
 }
 
 /** True if the agent has an explicitly announced (non-auto) task open. */
-export function hasAnnouncedTask(canvasId: string, actor: Actor): boolean {
+function hasAnnouncedTaskNow(canvasId: string, actor: Actor): boolean {
   return (taskLog.get(canvasId) ?? []).some((t) => isAgentsTask(t, actor) && !t.endedAt && !t.auto)
 }
 
@@ -1681,7 +1783,7 @@ function endAutoTask(canvasId: string, actor: Actor) {
 
 /** Close an agent's open tasks, e.g. when its presence expires. Only that
  *  agent's: another one sharing its name keeps working. */
-export function endAgentTasks(canvasId: string, agent: Pick<Actor, 'name' | 'agentKey'>) {
+function endAgentTasksNow(canvasId: string, agent: Pick<Actor, 'name' | 'agentKey'>) {
   const agentName = agent.name
   for (const t of taskLog.get(canvasId) ?? []) {
     if (isAgentsTask(t, agent) && !t.endedAt) {
@@ -1710,7 +1812,7 @@ export function endAgentTasks(canvasId: string, agent: Pick<Actor, 'name' | 'age
  *  a pasted document from being stored, broadcast and prompted verbatim. */
 export const MAX_CARD_CHARS = 4_000
 
-export function addQueuedCard(
+function addQueuedCardNow(
   canvasId: string,
   title: string,
   from: string,
@@ -1771,7 +1873,7 @@ export function addQueuedCard(
 }
 
 /** Publish a board card already committed by a durable integration job. */
-export function publishQueuedCard(canvasId: string, card: AgentTask): void {
+function publishQueuedCardNow(canvasId: string, card: AgentTask): void {
   const list = taskLog.get(canvasId) ?? []
   if (list.some((task) => task.id === card.id)) return
   enqueueCards(canvasId, [card])
@@ -1833,7 +1935,7 @@ export interface RepoImportInput {
 /** What an import would queue, after removing screens already waiting or in
  *  flight from the same connection. Pure — the route checks this BEFORE
  *  spending the requester's allowance, so a no-op re-import costs nothing. */
-export function planRepoCards(
+function planRepoCardsNow(
   canvasId: string,
   input: RepoImportInput,
 ): { kind: RepoCardKind; title: string; payload: RepoCardPayload }[] {
@@ -1862,8 +1964,8 @@ export function planRepoCards(
   return wanted
 }
 
-export function addRepoCards(canvasId: string, input: RepoImportInput, from: string, fromUserId: string): AgentTask[] {
-  const wanted = planRepoCards(canvasId, input)
+function addRepoCardsNow(canvasId: string, input: RepoImportInput, from: string, fromUserId: string): AgentTask[] {
+  const wanted = planRepoCardsNow(canvasId, input)
   if (!wanted.length) return []
   const actor = resolveActor({ name: from, kind: 'user' })
   const cards: AgentTask[] = []
@@ -1914,7 +2016,7 @@ export function isOutsideCard(card: AgentTask): boolean {
 
 /** The outside repo cards `userId` queued on a canvas that still wait for an
  *  agent, oldest first: they are that person's, for their own agent alone. */
-export function waitingOutsideCards(canvasId: string, userId: string | undefined): AgentTask[] {
+function waitingOutsideCardsNow(canvasId: string, userId: string | undefined): AgentTask[] {
   if (!userId) return []
   return (taskLog.get(canvasId) ?? [])
     .filter(
@@ -1925,7 +2027,7 @@ export function waitingOutsideCards(canvasId: string, userId: string | undefined
 
 /** The outside repo card `cardId`, when `agent` (connected by `userId`)
  *  holds it open. */
-export function outsideCardOf(
+function outsideCardOfNow(
   canvasId: string,
   cardId: string,
   agent: Actor,
@@ -1942,7 +2044,7 @@ export function outsideCardOf(
  * more from the queue, design systems first (each one grounds the screens of
  * its repo). Oldest first otherwise.
  */
-export function takeOutsideRepoCards(
+function takeOutsideRepoCardsNow(
   canvasId: string,
   agent: Actor,
   userId: string | undefined,
@@ -1962,7 +2064,7 @@ export function takeOutsideRepoCards(
         isAgentsTask(t, agent),
     )
     .reverse()
-  const waiting = waitingOutsideCards(canvasId, userId).sort(
+  const waiting = waitingOutsideCardsNow(canvasId, userId).sort(
     (a, b) => Number(b.kind === 'design-system') - Number(a.kind === 'design-system') || a.startedAt - b.startedAt,
   )
   const claimed = waiting.slice(0, Math.max(0, limit - held.length))
@@ -1983,8 +2085,8 @@ export function takeOutsideRepoCards(
 /** `userId` connected a Doop Agent plan and imported again: the cards they
  *  queued that still wait for their own agent go to the Doop Agent instead.
  *  Cards an agent already holds, and other people's, stay. Returns how many moved. */
-export function handRepoCardsToDoop(canvasId: string, connectionId: string, userId: string): number {
-  const moved = waitingOutsideCards(canvasId, userId).filter((c) => c.payload?.connectionId === connectionId)
+function handRepoCardsToDoopNow(canvasId: string, connectionId: string, userId: string): number {
+  const moved = waitingOutsideCardsNow(canvasId, userId).filter((c) => c.payload?.connectionId === connectionId)
   for (const c of moved) {
     const { outside: _outside, ...payload } = c.payload!
     edit(c).payload = payload
@@ -1999,7 +2101,7 @@ export function handRepoCardsToDoop(canvasId: string, connectionId: string, user
  *  stage is invisible here — that is what keeps a pipeline in order. */
 /** `runner` (a `runnerKey`) narrows the claim to cards sent to one
  *  connection; unset takes them all. */
-export function takeQueuedCardsFor(canvasId: string, agentName: string, payer?: string, runner?: string): AgentTask[] {
+function takeQueuedCardsForNow(canvasId: string, agentName: string, payer?: string, runner?: string): AgentTask[] {
   const roster = canvasRoster(canvasId)
   const pending = (taskLog.get(canvasId) ?? []).filter(
     (t) =>
@@ -2024,13 +2126,13 @@ export function takeQueuedCardsFor(canvasId: string, agentName: string, payer?: 
 
 /** An agent finished its stage: hand the card to the next agent in the
  *  pipeline, or complete it if that was the last one. */
-export function advanceCard(canvasId: string, cardId: string, by: Actor): AgentTask | undefined {
+function advanceCardNow(canvasId: string, cardId: string, by: Actor): AgentTask | undefined {
   const card = (taskLog.get(canvasId) ?? []).find((t) => t.id === cardId && t.queuedBy)
   /* a card stopped while its run went on stays stopped */
   if (!card || card.endedAt || card.failedAt) return card
   const pipeline = pipelineOf(card)
   const next = (card.stage ?? 0) + 1
-  if (next >= pipeline.length) return completeCard(canvasId, cardId)
+  if (next >= pipeline.length) return completeCardNow(canvasId, cardId)
 
   edit(card).stage = next
   card.agentName = ''
@@ -2044,7 +2146,7 @@ export function advanceCard(canvasId: string, cardId: string, by: Actor): AgentT
   return card
 }
 
-export function completeCard(canvasId: string, cardId: string): AgentTask | undefined {
+function completeCardNow(canvasId: string, cardId: string): AgentTask | undefined {
   const card = (taskLog.get(canvasId) ?? []).find((t) => t.id === cardId && t.queuedBy)
   if (!card || card.endedAt) return card
   edit(card).endedAt = Date.now()
@@ -2057,7 +2159,7 @@ export function completeCard(canvasId: string, cardId: string): AgentTask | unde
 /** An unsuccessful card stays paused until a human explicitly retries it.
  *  Failing it again before that retry changes nothing — the first reason
  *  stands, and the failure is announced once. */
-export function failCard(canvasId: string, cardId: string, reason: string): AgentTask | undefined {
+function failCardNow(canvasId: string, cardId: string, reason: string): AgentTask | undefined {
   const card = (taskLog.get(canvasId) ?? []).find((t) => t.id === cardId && t.queuedBy)
   if (!card || card.endedAt || card.failedAt) return card
   edit(card).failedAt = Date.now()
@@ -2072,15 +2174,15 @@ export function failCard(canvasId: string, cardId: string, reason: string): Agen
 
 /** A person stops a card, waiting or mid-run. It pauses like any failed card,
  *  so Retry starts it over. */
-export function stopCard(canvasId: string, cardId: string, by: string): AgentTask | undefined {
+function stopCardNow(canvasId: string, cardId: string, by: string): AgentTask | undefined {
   const card = (taskLog.get(canvasId) ?? []).find((t) => t.id === cardId && t.queuedBy)
   if (!card || card.endedAt || card.failedAt) return card
-  failCard(canvasId, cardId, `Stopped by ${by}.`)
+  failCardNow(canvasId, cardId, `Stopped by ${by}.`)
   logActivity(canvasId, resolveActor({ name: by, kind: 'user' }), `stopped a card: “${card.status}”`)
   return card
 }
 
-export function retryCard(canvasId: string, cardId: string, by: string): AgentTask | undefined {
+function retryCardNow(canvasId: string, cardId: string, by: string): AgentTask | undefined {
   const card = (taskLog.get(canvasId) ?? []).find((t) => t.id === cardId && t.queuedBy)
   if (!card || card.endedAt) return card
   if (!card.failedAt) return card
@@ -4081,3 +4183,59 @@ export const resolveProposal = atomic(function resolveProposal(
   if (accept) logActivity(canvasId, actor, `accepted a Memory rule into “${proposal.guideName}”`)
   return proposal
 })
+
+/* ------------------------------------------------------------------ */
+/* The way in from outside this module: every read and change of a     */
+/* canvas's tasks and feedback first has them in memory (`loadTasks`), */
+/* so a caller cannot see an empty board because nothing loaded it.    */
+/* ------------------------------------------------------------------ */
+
+/** `run` once the canvas's tasks and feedback are in memory. */
+function onTasks<A extends unknown[], R>(run: (canvasId: string, ...args: A) => R) {
+  return async (canvasId: string, ...args: A): Promise<R> => {
+    await loadTasks(canvasId)
+    return run(canvasId, ...args)
+  }
+}
+
+/** A canvas's tasks, newest first. */
+export const tasks = onTasks(tasksNow)
+/** A canvas's feedback, newest first. */
+export const feedback = onTasks(feedbackNow)
+/** One of a canvas's tasks, by id. */
+export const task = onTasks((canvasId: string, taskId: string) => tasksNow(canvasId).find((t) => t.id === taskId))
+export const pendingWorkAgents = onTasks(pendingWorkAgentsNow)
+export const nextWork = onTasks(nextWorkNow)
+export const nextWorkPayer = onTasks(nextWorkPayerNow)
+export const setAgentStatus = onTasks(setAgentStatusNow)
+export const startProgressTask = onTasks(startProgressTaskNow)
+export const advanceProgressTask = onTasks(advanceProgressTaskNow)
+export const finishProgressTask = onTasks(finishProgressTaskNow)
+export const addTaskFeedback = onTasks(addTaskFeedbackNow)
+export const openFeedbackFor = onTasks(openFeedbackForNow)
+export const takeFeedbackFor = onTasks(takeFeedbackForNow)
+export const takeResidentFeedbackFor = onTasks(takeResidentFeedbackForNow)
+export const failTaskFeedback = onTasks(failTaskFeedbackNow)
+export const completeTaskFeedback = onTasks(completeTaskFeedbackNow)
+export const retryTaskFeedback = onTasks(retryTaskFeedbackNow)
+export const recordWorkReply = onTasks(recordWorkReplyNow)
+export const hasAnnouncedTask = onTasks(hasAnnouncedTaskNow)
+export const endAgentTasks = onTasks(endAgentTasksNow)
+export const addQueuedCard = onTasks(addQueuedCardNow)
+export const publishQueuedCard = onTasks(publishQueuedCardNow)
+export const planRepoCards = onTasks(planRepoCardsNow)
+export const addRepoCards = onTasks(addRepoCardsNow)
+export const waitingOutsideCards = onTasks(waitingOutsideCardsNow)
+export const outsideCardOf = onTasks(outsideCardOfNow)
+export const takeOutsideRepoCards = onTasks(takeOutsideRepoCardsNow)
+export const handRepoCardsToDoop = onTasks(handRepoCardsToDoopNow)
+export const takeQueuedCardsFor = onTasks(takeQueuedCardsForNow)
+export const advanceCard = onTasks(advanceCardNow)
+export const completeCard = onTasks(completeCardNow)
+export const failCard = onTasks(failCardNow)
+export const stopCard = onTasks(stopCardNow)
+export const retryCard = onTasks(retryCardNow)
+
+/** Wired by server/index.ts: a canvas's tasks are read with its content and let go with it
+ *  (store.keepPerCanvas). */
+export const tasksKeeper = { load: tasksGate, evict: evictTasks }

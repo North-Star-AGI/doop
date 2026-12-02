@@ -13,6 +13,7 @@ import type { Canvas, ElementComment, Frame } from '../shared/types.ts'
  * action layer run and mock only persistence, so they can read the stored
  * comment/activity/decision logs back. */
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   refreshAssetRefs: () => {},
   saveFrame: () => {},
   saveFrameNow: async () => {},
@@ -427,7 +428,7 @@ describe('element-comment write MCP tools', () => {
     vi.spyOn(actions, 'comment').mockResolvedValue(root)
     vi.spyOn(actions, 'openThread').mockResolvedValue({ root, frame: FRAME })
     vi.spyOn(actions, 'replyToComment').mockResolvedValue(comment({ id: 'm2', parentId: 'm1' }))
-    vi.spyOn(actions, 'takeFeedbackFor').mockReturnValue([
+    vi.spyOn(actions, 'takeFeedbackFor').mockResolvedValue([
       {
         id: 'fb1',
         taskId: 't1',
@@ -438,7 +439,7 @@ describe('element-comment write MCP tools', () => {
         at: 1,
       },
     ])
-    vi.spyOn(actions, 'getTasks').mockReturnValue([])
+    vi.spyOn(actions, 'tasks').mockResolvedValue([])
     const { client, close } = await connect()
     try {
       const { raw } = await call(client, 'reply_to_comment', {

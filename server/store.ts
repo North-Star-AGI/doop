@@ -97,6 +97,14 @@ function joinedHistory(stored: readonly ComponentSnapshot[], def: ComponentDef):
   return [...byRev.values()].sort((a, b) => a.rev - b.rev).slice(-MAX_COMPONENT_HISTORY)
 }
 
+/** Something another module keeps in memory for each open canvas (`store.keepPerCanvas`). */
+interface KeptPerCanvas {
+  /** Undefined when the canvas's share is in memory (which counts as using it), else its read. */
+  load(canvasId: string): Promise<void> | undefined
+  /** Drop the share of each canvas `idle` passes: last used at `usedAt`, and not open now. */
+  evict(idle: (canvasId: string, usedAt: number) => boolean): void
+}
+
 /**
  * In-memory canvas/frame state — the hot path for reads, reveals and
  * broadcasts. Every committed mutation is mirrored to the database via
@@ -147,6 +155,8 @@ class Store {
    *  something last asked for them; and the reads in flight */
   private revisionsUsed = new Map<string, number>()
   private revisionsReading = new Map<string, Promise<void>>()
+  /** what other modules keep per open canvas (`keepPerCanvas`) */
+  private keptPerCanvas: KeptPerCanvas[] = []
   /** rooms, agents and streams the store cannot see (wired by index.ts): true
    *  when the whole canvas is in use, else the pages people are looking at */
   private inUse: (canvasId: string) => boolean | ReadonlySet<string> = () => false
@@ -268,6 +278,8 @@ class Store {
     if (!this.canvases.has(canvasId)) return undefined
     this.loads.set(canvasId, (this.loads.get(canvasId) ?? 0) + 1)
     try {
+      /* what is kept with an open canvas comes with it */
+      await this.loadContent(canvasId)
       /* a frame moved onto these pages while their HTML was read is read in turn */
       for (let pass = 0; pass < MAX_LOAD_PASSES; pass++) {
         const canvas = this.canvases.get(canvasId)
@@ -288,6 +300,25 @@ class Store {
       if (left > 0) this.loads.set(canvasId, left)
       else this.loads.delete(canvasId)
     }
+  }
+
+  /** What other modules keep in memory for the canvas while it is open (`keepPerCanvas`), read
+   *  the first time and shared by concurrent calls. Every entry point that can reach a canvas
+   *  awaits this (or a frame load, which does) before reading the store synchronously. */
+  loadContent(canvasId: string): Promise<void> {
+    let reads: Promise<void>[] | undefined
+    for (const kept of this.keptPerCanvas) {
+      const read = kept.load(canvasId)
+      if (read) (reads ??= []).push(read)
+    }
+    return reads ? Promise.all(reads).then(() => undefined) : DONE
+  }
+
+  /** What another module keeps in memory for each open canvas (its agent tasks:
+   *  server/actions.ts) is read with the canvas (`loadContent`) and let go once the
+   *  canvas is idle (`evictIdle`): no page in memory, nothing loading, holding or using it. */
+  keepPerCanvas(kept: KeptPerCanvas) {
+    this.keptPerCanvas.push(kept)
   }
 
   /**
@@ -615,7 +646,17 @@ class Store {
     for (const canvasId of [...this.pagesUsed.keys()])
       evicted += this.evictPages(canvasId, (usedAt) => now - usedAt >= idleMs, now)
     this.evictRevisions(idleMs, now)
+    for (const kept of this.keptPerCanvas)
+      kept.evict((canvasId, usedAt) => now - usedAt >= idleMs && this.idleCanvas(canvasId))
     return evicted
+  }
+
+  /** Nothing has the canvas open: no page of it in memory, and nothing loading, holding or
+   *  using it. */
+  private idleCanvas(canvasId: string): boolean {
+    if (this.pagesUsed.has(canvasId) || this.loads.has(canvasId) || this.holds.has(canvasId)) return false
+    const inUse = this.inUse(canvasId)
+    return !(inUse === true || (inUse && inUse.size))
   }
 
   /** Drop the pages of a canvas `idle` picks, unless held, in use or waiting

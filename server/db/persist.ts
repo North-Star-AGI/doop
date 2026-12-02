@@ -1393,6 +1393,8 @@ export function saveTask(canvasId: string, task: AgentTask) {
           failureReason: row.failureReason,
           pipeline: row.pipeline,
           stage: row.stage,
+          /* a repo card handed from the person's own agent to the Doop Agent changes it */
+          payload: row.payload,
           frameIds: row.frameIds,
           reply: row.reply,
         },
@@ -1437,6 +1439,268 @@ export function saveFeedback(fb: TaskFeedback) {
         },
       })
   queueRowWrite(t.feedback, fb.id, fb.canvasId, write)
+}
+
+/* Agent tasks and their feedback are read per canvas when it opens or is asked about (actions.ts), never
+   at boot. What a restart left half done is settled in the table first (settleInterruptedWork). */
+
+function taskFromRow(row: typeof t.tasks.$inferSelect): AgentTask {
+  return {
+    id: row.id,
+    agentName: row.agentName,
+    ...(row.agentKey != null ? { agentKey: row.agentKey } : {}),
+    ...(row.owner != null ? { owner: row.owner } : {}),
+    color: row.color,
+    status: row.status,
+    startedAt: row.startedAt,
+    ...(row.endedAt != null ? { endedAt: row.endedAt } : {}),
+    ...(row.auto ? { auto: true } : {}),
+    ...(row.queuedBy != null ? { queuedBy: row.queuedBy } : {}),
+    ...(row.queuedByUserId != null ? { queuedByUserId: row.queuedByUserId } : {}),
+    ...(row.claimedAt != null ? { claimedAt: row.claimedAt } : {}),
+    ...(row.failedAt != null ? { failedAt: row.failedAt } : {}),
+    ...(row.failureReason != null ? { failureReason: row.failureReason } : {}),
+    ...(row.pipeline ? { pipeline: row.pipeline.split(',').filter(Boolean) } : {}),
+    ...(row.stage != null ? { stage: row.stage } : {}),
+    ...(row.attachments ? { attachments: row.attachments.split(',').filter(Boolean) } : {}),
+    ...repoCardFields(row.kind, row.payload),
+    ...scopeField(row.scope),
+    ...(row.frameIds ? { frameIds: row.frameIds.split(',').filter(Boolean) } : {}),
+    ...runnerField(row.runner),
+    ...(row.reply != null ? { reply: row.reply } : {}),
+  }
+}
+
+function feedbackFromRow(row: typeof t.feedback.$inferSelect): TaskFeedback {
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    canvasId: row.canvasId,
+    agentName: row.agentName,
+    ...(row.targetAgent != null ? { targetAgent: row.targetAgent } : {}),
+    from: row.fromName,
+    ...(row.fromUserId != null ? { fromUserId: row.fromUserId } : {}),
+    ...runnerField(row.runner),
+    text: row.text,
+    at: row.at,
+    ...(row.deliveredAt != null ? { deliveredAt: row.deliveredAt } : {}),
+    ...(row.claimedBy != null ? { claimedBy: row.claimedBy } : {}),
+    ...(row.claimedByResident != null ? { claimedByResident: row.claimedByResident } : {}),
+    ...(row.completedAt != null ? { completedAt: row.completedAt } : {}),
+    ...(row.failedAt != null ? { failedAt: row.failedAt } : {}),
+    ...(row.failureReason != null ? { failureReason: row.failureReason } : {}),
+    ...(row.reply != null ? { reply: row.reply } : {}),
+  }
+}
+
+/** A canvas's newest tasks (and every card still on its board, however old: the cap bounds
+ *  history, never open work) and newest feedback, newest first, after the writes still on
+ *  their way to the table. */
+export async function readTasks(canvasId: string): Promise<{ tasks: AgentTask[]; feedback: TaskFeedback[] }> {
+  await Promise.all([pendingRowWrites(canvasId, t.tasks), pendingRowWrites(canvasId, t.feedback)])
+  const [newest, openCards, feedbackRows] = await Promise.all([
+    db.select().from(t.tasks).where(eq(t.tasks.canvasId, canvasId)).orderBy(desc(t.tasks.startedAt)).limit(LOG_CAP),
+    db
+      .select()
+      .from(t.tasks)
+      .where(and(eq(t.tasks.canvasId, canvasId), isNull(t.tasks.endedAt), isNotNull(t.tasks.queuedBy))),
+    db.select().from(t.feedback).where(eq(t.feedback.canvasId, canvasId)).orderBy(desc(t.feedback.at)).limit(LOG_CAP),
+  ])
+  const ids = new Set(newest.map((row) => row.id))
+  const older = openCards.filter((row) => !ids.has(row.id)).sort((a, b) => b.startedAt - a.startedAt)
+  return { tasks: [...newest, ...older].map(taskFromRow), feedback: feedbackRows.map(feedbackFromRow) }
+}
+
+/** The canvas a task (or a feedback entry) is on: from its write still queued or given up (the
+ *  row may not exist yet), else its row. */
+export async function taskCanvasId(taskId: string): Promise<string | undefined> {
+  const key = `${getTableName(t.tasks)}\0${taskId}`
+  const queued = rowWrites.get(key)?.canvasId ?? rowsUnfiled.get(key)
+  if (queued) return queued
+  const [row] = await db.select({ canvasId: t.tasks.canvasId }).from(t.tasks).where(eq(t.tasks.id, taskId))
+  return row?.canvasId
+}
+
+export async function feedbackCanvasId(feedbackId: string): Promise<string | undefined> {
+  const key = `${getTableName(t.feedback)}\0${feedbackId}`
+  const queued = rowWrites.get(key)?.canvasId ?? rowsUnfiled.get(key)
+  if (queued) return queued
+  const [row] = await db.select({ canvasId: t.feedback.canvasId }).from(t.feedback).where(eq(t.feedback.id, feedbackId))
+  return row?.canvasId
+}
+
+/** Has a task or feedback write of this canvas not landed yet, on its way or given up? Its tasks
+ *  stay in memory until it has. */
+export function taskWritesPending(canvasId: string): boolean {
+  const ofTasks = (key: string) =>
+    key.startsWith(`${getTableName(t.tasks)}\0`) || key.startsWith(`${getTableName(t.feedback)}\0`)
+  for (const [key, queued] of rowWrites) if (queued.canvasId === canvasId && ofTasks(key)) return true
+  for (const [key, lostOf] of rowsUnfiled) if (lostOf === canvasId && ofTasks(key)) return true
+  return false
+}
+
+/** The canvas's tasks and feedback whose last write was given up: to save again from memory. */
+export function lostTaskWrites(canvasId: string): { tasks: string[]; feedback: string[] } {
+  const ids = (table: PgTable) =>
+    [...rowsUnfiled]
+      .filter(([key, lostOf]) => lostOf === canvasId && key.startsWith(`${getTableName(table)}\0`))
+      .map(([key]) => key.slice(getTableName(table).length + 1))
+  return { tasks: ids(t.tasks), feedback: ids(t.feedback) }
+}
+
+/** For the home list, of canvases whose tasks are not in memory: the agents that worked on
+ *  each among its newest tasks (one entry per name and owner, with when it last started), and
+ *  its unfinished tasks. */
+export async function readTaskSummaries(canvasIds: readonly string[]): Promise<{
+  agents: { canvasId: string; name: string; owner: string | undefined; lastAt: number }[]
+  open: Map<string, AgentTask[]>
+}> {
+  const open = new Map<string, AgentTask[]>()
+  if (!canvasIds.length) return { agents: [], open }
+  const ids = sql.join(
+    canvasIds.map((id) => sql`${id}`),
+    sql`, `,
+  )
+  const [agentRows, openRows] = await Promise.all([
+    /* each canvas's newest tasks through (canvas_id, started_at): never its whole history */
+    db.execute(sql`
+      select n.canvas_id, n.agent_name, n.owner, max(n.started_at) as last_at
+      from canvases c
+      cross join lateral (
+        select canvas_id, agent_name, owner, started_at from tasks
+        where tasks.canvas_id = c.id order by tasks.started_at desc limit ${LOG_CAP}
+      ) n
+      where c.id in (${ids}) and n.agent_name <> ''
+      group by n.canvas_id, n.agent_name, n.owner`),
+    /* through tasks_open_idx: unfinished tasks are a handful */
+    db
+      .select()
+      .from(t.tasks)
+      .where(and(inArray(t.tasks.canvasId, [...canvasIds]), isNull(t.tasks.endedAt), isNull(t.tasks.failedAt)))
+      .orderBy(desc(t.tasks.startedAt)),
+  ])
+  for (const row of openRows) open.set(row.canvasId, [...(open.get(row.canvasId) ?? []), taskFromRow(row)])
+  const rows = (agentRows as unknown as { rows: Record<string, unknown>[] }).rows
+  const agents = rows.map((row) => ({
+    canvasId: String(row.canvas_id),
+    name: String(row.agent_name),
+    owner: row.owner == null ? undefined : String(row.owner),
+    lastAt: Number(row.last_at),
+  }))
+  return { agents, open }
+}
+
+/** Canvases with an unfinished task: the ones a Live Activity can follow. */
+export async function canvasesWithOpenTasks(): Promise<Set<string>> {
+  const rows = await db
+    .selectDistinct({ canvasId: t.tasks.canvasId })
+    .from(t.tasks)
+    .where(and(isNull(t.tasks.endedAt), isNull(t.tasks.failedAt)))
+  return new Set(rows.map((row) => row.canvasId))
+}
+
+/** Of these canvases (every canvas, when not given), the ones with a board card no agent has
+ *  claimed yet that a resident agent may pick up: not a repo card queued for the person's own
+ *  agent (`payload.outside`). */
+export async function canvasesWithWaitingCards(canvasIds?: readonly string[]): Promise<Set<string>> {
+  if (canvasIds && !canvasIds.length) return new Set()
+  const rows = await db
+    .select({ canvasId: t.tasks.canvasId, kind: t.tasks.kind, payload: t.tasks.payload })
+    .from(t.tasks)
+    .where(
+      and(
+        isNull(t.tasks.endedAt),
+        isNull(t.tasks.failedAt),
+        isNotNull(t.tasks.queuedBy),
+        eq(t.tasks.agentName, ''),
+        canvasIds ? inArray(t.tasks.canvasId, [...canvasIds]) : undefined,
+      ),
+    )
+  return new Set(
+    rows.filter((row) => !repoCardFields(row.kind, row.payload).payload?.outside).map((row) => row.canvasId),
+  )
+}
+
+/** Of these canvases, the ones with a comment asking an agent for work that no agent took yet. */
+export async function canvasesWithWaitingComments(canvasIds: readonly string[]): Promise<Set<string>> {
+  if (!canvasIds.length) return new Set()
+  const rows = await db
+    .selectDistinct({ canvasId: t.comments.canvasId })
+    .from(t.comments)
+    .where(
+      and(
+        eq(t.comments.forAgent, true),
+        isNull(t.comments.claimedBy),
+        isNull(t.comments.failedAt),
+        isNull(t.comments.resolvedAt),
+        inArray(t.comments.canvasId, [...canvasIds]),
+      ),
+    )
+  return new Set(rows.map((row) => row.canvasId))
+}
+
+/** Of these canvases, the ones with feedback not handed to an agent yet. */
+export async function canvasesWithWaitingFeedback(canvasIds: readonly string[]): Promise<Set<string>> {
+  if (!canvasIds.length) return new Set()
+  const rows = await db
+    .selectDistinct({ canvasId: t.feedback.canvasId })
+    .from(t.feedback)
+    .where(
+      and(isNull(t.feedback.deliveredAt), isNull(t.feedback.failedAt), inArray(t.feedback.canvasId, [...canvasIds])),
+    )
+  return new Set(rows.map((row) => row.canvasId))
+}
+
+/**
+ * At boot, before anything reads a canvas's tasks: work the last process left half done ends
+ * the way a person can see. A status task still open closes (no agent of that process will
+ * post again); a board card an agent had claimed pauses as failed for a person to retry.
+ * Feedback an agent had taken and not finished fails too, retryable.
+ */
+export async function settleInterruptedWork(now = Date.now()): Promise<void> {
+  const stopped = 'The agent stopped before finishing. Retry when you are ready.'
+  const [openTasks, takenFeedback] = await Promise.all([
+    db
+      .select({
+        id: t.tasks.id,
+        agentName: t.tasks.agentName,
+        queuedBy: t.tasks.queuedBy,
+        failedAt: t.tasks.failedAt,
+      })
+      .from(t.tasks)
+      .where(isNull(t.tasks.endedAt)),
+    db
+      .select({ id: t.feedback.id, claimedBy: t.feedback.claimedBy, claimedByResident: t.feedback.claimedByResident })
+      .from(t.feedback)
+      .where(and(isNotNull(t.feedback.deliveredAt), isNull(t.feedback.completedAt), isNull(t.feedback.failedAt))),
+  ])
+  const closed: string[] = []
+  const claimedCards: string[] = []
+  const writes: Promise<unknown>[] = []
+  for (const row of openTasks) {
+    if (row.queuedBy != null) {
+      if (row.agentName && row.failedAt == null) claimedCards.push(row.id)
+    } else closed.push(row.id)
+  }
+  if (closed.length) writes.push(db.update(t.tasks).set({ endedAt: now }).where(inArray(t.tasks.id, closed)))
+  if (claimedCards.length)
+    writes.push(
+      db.update(t.tasks).set({ failedAt: now, failureReason: stopped }).where(inArray(t.tasks.id, claimedCards)),
+    )
+  /* a resident run's claim (or, from before claims recorded it, a built-in agent's) is this
+     process's own run; any other claim was an outside agent's, cut off from this server */
+  const resident = takenFeedback.filter(
+    (row) => row.claimedByResident ?? roleByAgentName(row.claimedBy ?? undefined, AGENT_ROLES) != null,
+  )
+  const outside = takenFeedback.filter((row) => !resident.includes(row))
+  const failFeedback = (rows: { id: string }[], failureReason: string) => {
+    const ids = rows.map((row) => row.id)
+    if (ids.length)
+      writes.push(db.update(t.feedback).set({ failedAt: now, failureReason }).where(inArray(t.feedback.id, ids)))
+  }
+  failFeedback(resident, stopped)
+  failFeedback(outside, 'Interrupted by a server restart. Retry when you are ready.')
+  await Promise.all(writes)
 }
 
 export function saveComment(c: ElementComment) {
@@ -1761,8 +2025,6 @@ export async function settleWrites(getFrame: (id: string) => Frame | undefined):
 
 export interface Hydrated {
   canvases: Canvas[]
-  tasks: Map<string, AgentTask[]> // canvasId -> newest first
-  feedback: Map<string, TaskFeedback[]>
   /** comment id -> the positional CSS path an element comment was anchored
    *  by before element ids; `backfillElementIds` turns each into a stamp */
   legacyCommentSelectors: Map<string, string>
@@ -1779,8 +2041,6 @@ export async function hydrate(): Promise<Hydrated> {
   const [
     canvasRows,
     frameRows,
-    taskRows,
-    feedbackRows,
     legacyCommentSelectors,
     guidelineRows,
     componentRows,
@@ -1794,8 +2054,6 @@ export async function hydrate(): Promise<Hydrated> {
     /* every column but html: frame HTML is most of the database and loads
        per canvas when something needs it (store.load) */
     db.select(frameMetaColumns).from(t.frames),
-    db.select().from(t.tasks).orderBy(desc(t.tasks.startedAt)),
-    db.select().from(t.feedback).orderBy(desc(t.feedback.at)),
     bootComments(),
     db.select().from(t.guidelines).orderBy(t.guidelines.name),
     db.select(componentColumns).from(t.components).orderBy(t.components.name),
@@ -1902,100 +2160,6 @@ export async function hydrate(): Promise<Hydrated> {
     })
   }
 
-  const now = Date.now()
-  const interruptedReason = 'The agent stopped before finishing. Retry when you are ready.'
-  const tasks = new Map<string, AgentTask[]>()
-  for (const row of taskRows) {
-    const list = tasks.get(row.canvasId) ?? []
-    /* A task still open across a restart belongs to an agent that's gone.
-       Ordinary status tasks close; claimed board cards pause in a visible
-       failed state and require a human retry. */
-    const isOpenCard = row.queuedBy != null && row.endedAt == null
-    /* the cap bounds history, never open work: an unfinished card older than
-       the newest hundred rows still belongs on the board (same rule as
-       actions.trimTaskLog keeps in memory) */
-    if (list.length >= LOG_CAP && !isOpenCard) continue
-    const endedAt = isOpenCard ? undefined : (row.endedAt ?? now)
-    const interruptedCard = isOpenCard && !!row.agentName
-    const failedAt = row.failedAt ?? (interruptedCard ? now : undefined)
-    const failureReason = row.failureReason ?? (interruptedCard ? interruptedReason : undefined)
-    if (row.endedAt == null && !isOpenCard)
-      queueRowWrite(t.tasks, row.id, row.canvasId, () =>
-        db.update(t.tasks).set({ endedAt }).where(eq(t.tasks.id, row.id)),
-      )
-    if (interruptedCard && row.failedAt == null) {
-      queueRowWrite(t.tasks, row.id, row.canvasId, () =>
-        db.update(t.tasks).set({ failedAt, failureReason }).where(eq(t.tasks.id, row.id)),
-      )
-    }
-    list.push({
-      id: row.id,
-      agentName: row.agentName,
-      ...(row.agentKey != null ? { agentKey: row.agentKey } : {}),
-      ...(row.owner != null ? { owner: row.owner } : {}),
-      color: row.color,
-      status: row.status,
-      startedAt: row.startedAt,
-      ...(endedAt !== undefined ? { endedAt } : {}),
-      ...(row.auto ? { auto: true } : {}),
-      ...(row.queuedBy != null ? { queuedBy: row.queuedBy } : {}),
-      ...(row.queuedByUserId != null ? { queuedByUserId: row.queuedByUserId } : {}),
-      ...(row.claimedAt != null ? { claimedAt: row.claimedAt } : {}),
-      ...(failedAt !== undefined ? { failedAt } : {}),
-      ...(failureReason !== undefined ? { failureReason } : {}),
-      ...(row.pipeline ? { pipeline: row.pipeline.split(',').filter(Boolean) } : {}),
-      ...(row.stage != null ? { stage: row.stage } : {}),
-      ...(row.attachments ? { attachments: row.attachments.split(',').filter(Boolean) } : {}),
-      ...repoCardFields(row.kind, row.payload),
-      ...scopeField(row.scope),
-      ...(row.frameIds ? { frameIds: row.frameIds.split(',').filter(Boolean) } : {}),
-      ...runnerField(row.runner),
-      ...(row.reply != null ? { reply: row.reply } : {}),
-    })
-    tasks.set(row.canvasId, list)
-  }
-
-  const feedback = new Map<string, TaskFeedback[]>()
-  for (const row of feedbackRows) {
-    const list = feedback.get(row.canvasId) ?? []
-    if (list.length >= LOG_CAP) continue
-    /* only resident runs are in-process; feedback claimed by an outside MCP
-       agent may still be in flight elsewhere, so it is left alone. The claim
-       records which it was, since a custom agent may share an outside agent's
-       name; a claim from before that record could only be a built-in's */
-    const interrupted =
-      (row.claimedByResident ?? roleByAgentName(row.claimedBy ?? undefined, AGENT_ROLES) != null) &&
-      row.deliveredAt != null &&
-      row.completedAt == null &&
-      row.failedAt == null
-    const failedAt = row.failedAt ?? (interrupted ? now : undefined)
-    const failureReason = row.failureReason ?? (interrupted ? interruptedReason : undefined)
-    if (interrupted)
-      queueRowWrite(t.feedback, row.id, row.canvasId, () =>
-        db.update(t.feedback).set({ failedAt, failureReason }).where(eq(t.feedback.id, row.id)),
-      )
-    list.push({
-      id: row.id,
-      taskId: row.taskId,
-      canvasId: row.canvasId,
-      agentName: row.agentName,
-      ...(row.targetAgent != null ? { targetAgent: row.targetAgent } : {}),
-      from: row.fromName,
-      ...(row.fromUserId != null ? { fromUserId: row.fromUserId } : {}),
-      ...runnerField(row.runner),
-      text: row.text,
-      at: row.at,
-      ...(row.deliveredAt != null ? { deliveredAt: row.deliveredAt } : {}),
-      ...(row.claimedBy != null ? { claimedBy: row.claimedBy } : {}),
-      ...(row.claimedByResident != null ? { claimedByResident: row.claimedByResident } : {}),
-      ...(row.completedAt != null ? { completedAt: row.completedAt } : {}),
-      ...(failedAt !== undefined ? { failedAt } : {}),
-      ...(failureReason !== undefined ? { failureReason } : {}),
-      ...(row.reply != null ? { reply: row.reply } : {}),
-    })
-    feedback.set(row.canvasId, list)
-  }
-
   const decisions = new Map<string, DesignDecision[]>()
   for (const row of decisionRows) {
     const list = decisions.get(row.canvasId) ?? []
@@ -2033,7 +2197,7 @@ export async function hydrate(): Promise<Hydrated> {
     proposals.set(row.canvasId, list)
   }
 
-  return { canvases, tasks, feedback, legacyCommentSelectors, decisions, proposals }
+  return { canvases, legacyCommentSelectors, decisions, proposals }
 }
 
 /** One-time import of the pre-DB data/store.json so existing canvases survive. */

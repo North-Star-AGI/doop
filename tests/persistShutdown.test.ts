@@ -58,6 +58,26 @@ it('retries a failed row write before the row’s next one, so the newest state 
   expect(persist.writeFailureCounts()).toEqual({ canvases: { failed: 1, gaveUp: 0 } })
 })
 
+it('keeps a task whose write was given up counted as unsaved until a later write of it lands', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  vi.useFakeTimers()
+  const task = { id: 'task-lost', agentName: 'Ada', color: '#000', status: 'Stop', startedAt: 1 } as AgentTask
+  /* the first try and its three retries all fail */
+  pool.failures = 4
+  persist.saveTask('canvas-lost', task)
+  await vi.runAllTimersAsync()
+  expect(pool.landed.has('task-lost')).toBe(false)
+  /* its canvas's tasks must not be let go: memory has the only copy */
+  expect(persist.taskWritesPending('canvas-lost')).toBe(true)
+  expect(persist.lostTaskWrites('canvas-lost')).toEqual({ tasks: ['task-lost'], feedback: [] })
+  /* and a reply to it still finds its canvas, though its row does not exist */
+  expect(await persist.taskCanvasId('task-lost')).toBe('canvas-lost')
+  persist.saveTask('canvas-lost', task)
+  await vi.runAllTimersAsync()
+  expect(pool.landed.has('task-lost')).toBe(true)
+  expect(persist.taskWritesPending('canvas-lost')).toBe(false)
+})
+
 /* last: a module that has shut down stays drained */
 it('waits at shutdown for the background writes still on their way, and counts them', async () => {
   pool.delay = 100

@@ -112,8 +112,8 @@ const HANDLERS: { [Name in SharedToolName]?: SharedToolHandler<Name> } = {
   },
   set_status: {
     access: 'edit',
-    run({ status }, { canvas, actor }) {
-      actions.setAgentStatus(canvas.id, actor, status)
+    async run({ status }, { canvas, actor }) {
+      await actions.setAgentStatus(canvas.id, actor, status)
       return { ok: true, data: { ok: true, status: status.trim() || null } }
     },
   },

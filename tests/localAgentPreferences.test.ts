@@ -14,6 +14,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../server/auth.ts', () => ({ isBanned: async () => false }))
 vi.mock('../server/resident.ts', () => ({ onFeedback: mocks.wake }))
 vi.mock('../server/access.ts', () => ({ canEditCanvas: () => true }))
+/* the table says which canvases have work waiting: here, every one */
+vi.mock('../server/actions.ts', () => ({ canvasesWithWaitingWork: async (ids: string[]) => ids }))
 vi.mock('../server/store.ts', () => ({ store: { canvases: new Map([['canvas', { id: 'canvas' }]]) } }))
 vi.mock('../server/localAgentPreferences.ts', () => ({
   getLocalAgentPreference: async () => ({ enabled: true, model: 'claude-sonnet-5' }),
@@ -69,7 +71,7 @@ it('does not sweep canvases on repeated idle polls from online desktops', async 
 it('wakes queued work when a desktop comes online', async () => {
   mocks.online.mockReturnValueOnce(false)
   expect((await poll()).status).toBe(200)
-  expect(mocks.wake).toHaveBeenCalledExactlyOnceWith('canvas')
+  await vi.waitFor(() => expect(mocks.wake).toHaveBeenCalledExactlyOnceWith('canvas'))
   await poll()
   expect(mocks.wake).toHaveBeenCalledOnce()
 })

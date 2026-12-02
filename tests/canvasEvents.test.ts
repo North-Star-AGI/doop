@@ -5,6 +5,7 @@ import type { AgentTask, Frame } from '../shared/types.ts'
    that every mutation that should be an event is one, after the room has
    been told, and that one bad listener never reaches the mutation. */
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   refreshAssetRefs: () => {},
   saveFrame: () => {},
   saveFrameNow: async () => {},
@@ -106,8 +107,8 @@ describe('what is an event', () => {
   })
 
   it('a board card finishing or failing — once', async () => {
-    actions.completeCard(CANVAS, 't1')
-    actions.completeCard(CANVAS, 't1')
+    await actions.completeCard(CANVAS, 't1')
+    await actions.completeCard(CANVAS, 't1')
     expect(seen.map((s) => s.event.type)).toEqual(['task.completed'])
     actions.hydrateLogs({
       tasks: new Map([[CANVAS, [card()]]]),
@@ -116,9 +117,9 @@ describe('what is an event', () => {
       proposals: new Map(),
     })
     /* a card hydrated mid-flight is failed as interrupted at boot; a human retry reopens it */
-    actions.retryCard(CANVAS, 't1', 'alice')
-    actions.failCard(CANVAS, 't1', 'rate limited')
-    actions.failCard(CANVAS, 't1', 'the runner gave up too') // a second report of the same failure
+    await actions.retryCard(CANVAS, 't1', 'alice')
+    await actions.failCard(CANVAS, 't1', 'rate limited')
+    await actions.failCard(CANVAS, 't1', 'the runner gave up too') // a second report of the same failure
     expect(seen.filter((s) => s.event.type === 'task.failed')).toHaveLength(1)
     expect(seen.at(-1)!.event).toMatchObject({ type: 'task.failed', reason: 'rate limited', task: { id: 't1' } })
   })

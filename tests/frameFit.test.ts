@@ -7,6 +7,7 @@ import type { Frame } from '../shared/types.ts'
    server's Chromium. Writes persist like any canvas change; only the frame
    left behind and what viewers are sent matter here, so persistence is stubbed. */
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   saveFrame: () => {},
   saveFrameNow: async () => {},
   saveCanvas: () => {},

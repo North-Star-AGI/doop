@@ -5,6 +5,7 @@ import type { Actor, ServerMessage } from '../shared/types'
    Frame rows are only counted, to show what an undone write never stored */
 const rows = vi.hoisted(() => ({ saved: [] as string[] }))
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   saveTask: () => {},
   saveActivity: () => {},
   saveCanvas: () => {},

@@ -206,15 +206,15 @@ async function sweep(canvasId: string) {
      model turn takes (store.evictIdle) */
   let release = () => {}
   try {
-    /* only a canvas with work is loaded: wake() sweeps every canvas a person
-       can edit, and loading them all would undo the per-canvas load. Its
-       comments are read when one of them asks an agent for work */
+    /* only a canvas with work is loaded (wake() asks the table which canvases have work before it
+       sweeps them). Its comments are read when one of them asks an agent for work; its tasks are
+       read by asking */
     await actions.loadAgentComments(canvasId)
-    if (!actions.pendingWorkAgents(canvasId).length) return
+    if (!(await actions.pendingWorkAgents(canvasId)).length) return
     await store.load(canvasId)
     release = store.hold(canvasId)
     for (let i = 0; i < MAX_SWEEP_RUNS; i++) {
-      const next = actions.pendingWorkAgents(canvasId).find((name) => !idle.has(name))
+      const next = (await actions.pendingWorkAgents(canvasId)).find((name) => !idle.has(name))
       if (!next) break
       const outcome = await runAgent(canvasId, next, stalled)
       if (outcome === 'idle') {
@@ -569,7 +569,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
   /* the default agent is never switched off, but the built-in one stands in
      should a team's roster lack it */
   const role = roleByAgentName(agentName, roster) ?? roleById(DEFAULT_ROLE_ID, roster) ?? AGENT_ROLES[0]!
-  const work = actions.nextWork(canvasId, role.name, stalled)
+  const work = await actions.nextWork(canvasId, role.name, stalled)
   if (work === undefined) return 'idle'
   const { payer, runner, key } = work
   /* the run claims only work that agrees on the connection: a card sent to
@@ -591,21 +591,21 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
   if (!model.userId && RESIDENT_TASK_LIMIT <= 0) {
     const reason =
       'The Doop Agent needs a connected account — connect your ChatGPT subscription or an OpenAI, OpenRouter, Gemini, DeepSeek, Kimi or Claude API key in Settings, then retry.'
-    for (const f of actions.takeResidentFeedbackFor(canvasId, role.name, payer, runnerFilter))
-      actions.failTaskFeedback(f.id, reason)
+    for (const f of await actions.takeResidentFeedbackFor(canvasId, role.name, payer, runnerFilter))
+      await actions.failTaskFeedback(canvasId, f.id, reason)
     for (const c of actions.takeAgentCommentsFor(canvasId, role.name, payer, runnerFilter))
       actions.failComment(c.id, reason)
-    for (const c of actions.takeQueuedCardsFor(canvasId, role.name, payer, runnerFilter))
-      actions.failCard(canvasId, c.id, reason)
+    for (const c of await actions.takeQueuedCardsFor(canvasId, role.name, payer, runnerFilter))
+      await actions.failCard(canvasId, c.id, reason)
     stalled.add(key)
     return 'no-model'
   }
   /* claim this agent's open work — the UI flips to "picked up" instantly.
      Claiming happens before the try so an agent with nothing to do never
      shows up in presence. */
-  const claimed = actions.takeResidentFeedbackFor(canvasId, role.name, payer, runnerFilter)
+  const claimed = await actions.takeResidentFeedbackFor(canvasId, role.name, payer, runnerFilter)
   const comments = actions.takeAgentCommentsFor(canvasId, role.name, payer, runnerFilter)
-  const allCards = actions.takeQueuedCardsFor(canvasId, role.name, payer, runnerFilter)
+  const allCards = await actions.takeQueuedCardsFor(canvasId, role.name, payer, runnerFilter)
   if (claimed.length === 0 && comments.length === 0 && allCards.length === 0) {
     /* nothing actually claimable for this payer — do not re-pick them */
     stalled.add(key)
@@ -636,11 +636,11 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
          failure outside any card, so none stays claimed forever */
       console.error('[resident] repo cards errored', err)
       for (const c of repoCards)
-        actions.failCard(canvasId, c.id, 'Doop hit a snag before finishing. Retry when you are ready.')
+        await actions.failCard(canvasId, c.id, 'Doop hit a snag before finishing. Retry when you are ready.')
     }
     if (claimed.length === 0 && comments.length === 0 && cards.length === 0) {
       clearInterval(heartbeat)
-      actions.setAgentStatus(canvasId, actor, '')
+      await actions.setAgentStatus(canvasId, actor, '')
       return 'ran'
     }
   }
@@ -648,14 +648,14 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
   const checks = stopChecks.get(canvasId) ?? new Set()
   stopChecks.set(canvasId, checks.add(stopCheck))
   try {
-    const tasks = actions.getTasks(canvasId)
+    const tasks = await actions.tasks(canvasId)
     const items: FeedbackItem[] = claimed.map((f) => ({
       from: f.from,
       text: f.text,
       about: tasks.find((t) => t.id === f.taskId)?.status ?? 'a task on this canvas',
     }))
 
-    actions.setAgentStatus(
+    await actions.setAgentStatus(
       canvasId,
       actor,
       items.length + comments.length > 0 ? 'Reading feedback…' : 'Picking up a card…',
@@ -984,6 +984,8 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
           /* the status showing when the connection dropped, so a recovered
              run picks its narration back up instead of staying "reconnecting" */
           let interruptedStatus: string | undefined
+          /* the retries' status lines, in the order they happen */
+          let retried = Promise.resolve()
           markChecksSeen(runState)
           const res = await retryModelTurn(
             () =>
@@ -1007,19 +1009,26 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
             {
               isCanceled: canceled,
               onRetry: (attempt) => {
-                interruptedStatus ??= currentStatus(canvasId, actor)
                 console.warn(
                   `[resident] model connection interrupted canvas=${canvasId} turn=${turn + 1} retry=${attempt}`,
                 )
-                actions.setAgentStatus(canvasId, actor, `Model connection interrupted — reconnecting (${attempt}/2)…`)
+                retried = retried.then(async () => {
+                  interruptedStatus ??= await currentStatus(canvasId, actor)
+                  await actions.setAgentStatus(
+                    canvasId,
+                    actor,
+                    `Model connection interrupted — reconnecting (${attempt}/2)…`,
+                  )
+                })
               },
             },
           )
-          if (interruptedStatus !== undefined) actions.setAgentStatus(canvasId, actor, interruptedStatus)
+          await retried
+          if (interruptedStatus !== undefined) await actions.setAgentStatus(canvasId, actor, interruptedStatus)
 
           if (canceled()) return 'ran'
           if (res.stop_reason === 'refusal') {
-            actions.setAgentStatus(canvasId, actor, "Couldn't address that feedback", { failed: true })
+            await actions.setAgentStatus(canvasId, actor, "Couldn't address that feedback", { failed: true })
             refused = true
             break
           }
@@ -1146,7 +1155,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
          account (its billing, its limits), not one they can act on */
       if (model.userId && err instanceof Error && connectionErrors.has(err)) crashDetail = err.message
       console.error('[resident] run errored', err)
-      actions.setAgentStatus(
+      await actions.setAgentStatus(
         canvasId,
         actor,
         accountError ??
@@ -1179,16 +1188,18 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
       uncheckedChanges(runState, canvasId, { seen: true }).length === 0
     if (cappedDone) finished = true
     const exhausted = capped && !cappedDone
-    if (exhausted) actions.setAgentStatus(canvasId, actor, 'Hit its limit — waiting for a retry', { failed: true })
+    if (exhausted)
+      await actions.setAgentStatus(canvasId, actor, 'Hit its limit — waiting for a retry', { failed: true })
     const noMutation = finished && requireMutation && !deliveredWork(runState) && !blockedWebsiteAccess
     const unverifiedMutation =
       finished && !blockedWebsiteAccess && cards.length > 0 && uncheckedChanges(runState, canvasId).length > 0
     if (blockedWebsiteAccess && !staleAccount) {
-      actions.setAgentStatus(canvasId, actor, 'Website blocked — needs screenshots', { failed: true })
+      await actions.setAgentStatus(canvasId, actor, 'Website blocked — needs screenshots', { failed: true })
     }
-    if (noMutation) actions.setAgentStatus(canvasId, actor, 'Nothing changed — waiting for a retry', { failed: true })
+    if (noMutation)
+      await actions.setAgentStatus(canvasId, actor, 'Nothing changed — waiting for a retry', { failed: true })
     if (unverifiedMutation)
-      actions.setAgentStatus(canvasId, actor, 'Change not verified — waiting for a retry', { failed: true })
+      await actions.setAgentStatus(canvasId, actor, 'Change not verified — waiting for a retry', { failed: true })
     console.log(
       `[resident] run end canvas=${canvasId} agent=${role.name} turns=${turnsUsed} finished=${finished} capped=${capped} refused=${refused} crashed=${crashed} mutations=${runState.mutatedFrames.size} sources=${runState.sourceFrames.size} deliverables=${deliverableFrames.length} tokenWrites=${runState.tokenWrites} arrangeWrites=${runState.arrangeWrites} componentWrites=${runState.componentWrites} verified=${runState.verifiedFrames.size}`,
     )
@@ -1208,7 +1219,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
         console.log(`[resident] summary canvas=${canvasId} ${summary.replace(/\s+/g, ' ').trim().slice(0, 500)}`)
         actions.agentSummary(canvasId, actor, summary)
         /* the agent's answer in the Agents tab's chat, beside the prompt */
-        actions.recordWorkReply(
+        await actions.recordWorkReply(
           canvasId,
           { cardIds: cards.map((c) => c.id), feedbackIds: claimed.map((f) => f.id) },
           summary,
@@ -1217,10 +1228,10 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
     }
     if (canceled()) return 'ran'
     if (finished && !blockedWebsiteAccess && !noMutation && !unverifiedMutation) {
-      for (const f of claimed) actions.completeTaskFeedback(f.id)
+      for (const f of claimed) await actions.completeTaskFeedback(canvasId, f.id)
       await settleComments(canvasId, comments, actor, { ok: true, summary }, runState)
       /* a card moves to the next agent in its pipeline, or finishes here */
-      for (const c of cards) actions.advanceCard(canvasId, c.id, actor)
+      for (const c of cards) await actions.advanceCard(canvasId, c.id, actor)
     } else {
       let reason: string
       if (staleAccount) {
@@ -1246,10 +1257,10 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
       } else {
         reason = `${role.name} changed a frame but could not verify it. Retry when you are ready.`
       }
-      for (const f of claimed) actions.failTaskFeedback(f.id, reason)
+      for (const f of claimed) await actions.failTaskFeedback(canvasId, f.id, reason)
       await settleComments(canvasId, comments, actor, { ok: false, reason }, runState)
       for (const c of cards) {
-        actions.failCard(canvasId, c.id, reason)
+        await actions.failCard(canvasId, c.id, reason)
       }
     }
   } finally {
@@ -1257,7 +1268,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
     if (checks.size === 0) stopChecks.delete(canvasId)
     clearInterval(heartbeat)
     /* clear the status — this completes the agent's task in the panel */
-    actions.setAgentStatus(canvasId, actor, '')
+    await actions.setAgentStatus(canvasId, actor, '')
   }
   return 'ran'
 }
@@ -1337,8 +1348,8 @@ export async function settleComments(
 }
 
 /** What the agent's panel entry currently says, or '' when nothing is open. */
-function currentStatus(canvasId: string, actor: Actor): string {
-  return actions.getTasks(canvasId).find((t) => isAgentsTask(t, actor) && !t.endedAt && !t.queuedBy)?.status ?? ''
+async function currentStatus(canvasId: string, actor: Actor): Promise<string> {
+  return (await actions.tasks(canvasId)).find((t) => isAgentsTask(t, actor) && !t.endedAt && !t.queuedBy)?.status ?? ''
 }
 
 interface ResidentSchemaOptions<Key extends string> {

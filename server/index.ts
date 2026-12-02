@@ -232,16 +232,18 @@ await webhooks.hydrateWebhooks()
 await hydrateFonts() // before the first request: frame writes add the faces they use
 await hydrateLibraries() // and the workspace library components they name
 billing.reportBillingConfig()
+/* before any canvas's tasks are read: what the last process left half done ends visibly */
+await persist.settleInterruptedWork()
 actions.hydrateLogs(data)
+/* a canvas's tasks and feedback are read when it opens, and let go when it is left alone */
+store.keepPerCanvas(actions.tasksKeeper)
 seed()
 
-/* Never-attempted queued cards get their first pickup after boot. Hydration
-   marks interrupted claimed cards as failed, so they are excluded until a
-   human explicitly retries them. */
+/* Never-attempted queued cards get their first pickup after boot. Interrupted
+   claimed cards were failed above, so they are excluded until a human
+   explicitly retries them. */
 {
-  const pending = [...data.tasks.entries()]
-    .filter(([, list]) => list.some((t) => t.queuedBy && !t.agentName && !t.endedAt && !actions.isOutsideCard(t)))
-    .map(([canvasId]) => canvasId)
+  const pending = [...(await persist.canvasesWithWaitingCards())]
   pending.forEach((canvasId, i) => {
     setTimeout(
       () => {
@@ -680,7 +682,7 @@ setInterval(() => {
       if (now - p.lastSeen > (p.status ? 60_000 : 20_000)) {
         byKey.delete(key)
         broadcast(canvasId, { type: 'presence:leave', clientId: p.clientId })
-        actions.endAgentTasks(canvasId, p) // an agent that went silent is no longer "working on" anything
+        void actions.endAgentTasks(canvasId, p) // an agent that went silent is no longer "working on" anything
       }
     }
   }
@@ -744,8 +746,9 @@ app.get('/healthz', (_req, res) => res.json({ ok: true }))
 app.get('/healthz/store', (_req, res) => {
   res.json({
     ...store.stats(),
-    /* canvases with their comments in memory (actions.comments) */
+    /* canvases with their comments in memory (actions.comments), and with their tasks */
     comments: actions.commentsInMemory(),
+    tasks: actions.tasksInMemory(),
     writeFailures: persist.writeFailureCounts(),
   })
 })
@@ -1322,7 +1325,7 @@ function withComposedFrames(body: unknown, depth = 0): unknown {
    Behind the session gate, so only a signed-in request can bring a canvas
    into memory. */
 /** What a route reads: loaded before it runs, and held (`scope`) until its response is done. */
-type LoadTarget = { canvasId: string; load: () => Promise<unknown>; scope: HoldScope }
+type LoadTarget = { canvasId: string; load: () => Promise<unknown>; scope?: HoldScope }
 
 const wholeCanvas = (canvasId: string): LoadTarget => ({ canvasId, load: () => store.load(canvasId), scope: 'all' })
 
@@ -1332,6 +1335,10 @@ const framesOfCanvas = (canvasId: string, frameIds: readonly string[]): LoadTarg
   scope: store.framesScope(canvasId, frameIds),
 })
 
+/** No frame HTML, but what is kept with an open canvas (its agent tasks): every route may read
+ *  that (store.loadContent). Nothing is held: no page is read for it. */
+const contentOf = (canvasId: string): LoadTarget => ({ canvasId, load: () => store.loadContent(canvasId) })
+
 function loadFirst(
   target: (req: express.Request) => LoadTarget | undefined | Promise<LoadTarget | undefined>,
 ): express.RequestHandler {
@@ -1339,7 +1346,7 @@ function loadFirst(
     const load = (found: LoadTarget | undefined) => {
       if (!found) return next()
       found.load().then(() => {
-        res.once('close', store.hold(found.canvasId, found.scope))
+        if (found.scope) res.once('close', store.hold(found.canvasId, found.scope))
         next()
       }, next)
     }
@@ -1349,7 +1356,7 @@ function loadFirst(
   }
 }
 
-/** Canvas routes that read no frame HTML: the canvas is not loaded for them. */
+/** Canvas routes that read no frame HTML: only what is kept with the open canvas is loaded for them. */
 const HTML_FREE_CANVAS_ROUTES: readonly [method: string, path: RegExp][] = [
   ['GET', /^\/(activity|agents|fonts|members|component-libraries|components\/[^/]+\/revisions)$/],
   ['PUT', /^\/(thumbnail|guides\/[^/]+|pages\/[^/]+\/(background|flow-start))$/],
@@ -1364,7 +1371,8 @@ function canvasRouteTarget(req: express.Request): LoadTarget | undefined {
   const canvasId = String(req.params.id)
   const canvas = store.getCanvas(canvasId)
   if (!canvas) return undefined
-  if (HTML_FREE_CANVAS_ROUTES.some(([method, path]) => req.method === method && path.test(req.path))) return undefined
+  if (HTML_FREE_CANVAS_ROUTES.some(([method, path]) => req.method === method && path.test(req.path)))
+    return contentOf(canvasId)
   const body: unknown = req.body
   /* a ticket for the actor: the frame the browser is about to edit there, so
      the server follows the actor with that frame known (store.loadForFrames).
@@ -1410,7 +1418,7 @@ async function commentRouteTarget(req: express.Request): Promise<LoadTarget | un
   const frameIds = [comment.frameId, moveTo].filter(
     (id): id is string => typeof id === 'string' && store.getFrame(id)?.canvasId === canvasId,
   )
-  if (!frameIds.length) return undefined
+  if (!frameIds.length) return contentOf(canvasId)
   return framesOfCanvas(canvasId, frameIds)
 }
 
@@ -1758,23 +1766,19 @@ app.get('/api/canvases', async (req, res) => {
      to names in one query — the home tiles wear them as an avatar stack */
   const peopleIds = new Set<string>()
   for (const c of list) for (const id of canvasPeopleIds(c.id)) peopleIds.add(id)
-  const users = new Map<string, { name: string; image: string | null }>()
-  if (peopleIds.size) {
-    const rows = await db
-      .select({ id: authSchema.user.id, name: authSchema.user.name, image: authSchema.user.image })
-      .from(authSchema.user)
-      .where(inArray(authSchema.user.id, [...peopleIds]))
-    for (const r of rows) users.set(r.id, r)
-  }
+  const [rows, work] = await Promise.all([
+    peopleIds.size
+      ? db
+          .select({ id: authSchema.user.id, name: authSchema.user.name, image: authSchema.user.image })
+          .from(authSchema.user)
+          .where(inArray(authSchema.user.id, [...peopleIds]))
+      : [],
+    actions.agentWorkOf(list.map((c) => c.id)),
+  ])
+  const users = new Map<string, { name: string; image: string | null }>(rows.map((r) => [r.id, r]))
   res.json(
     list.map((c) => {
-      /* which agents have worked on this canvas (most recent first), with
-         the user whose token they connected under and when they last worked */
-      const seen = new Map<string, { owner?: string; lastAt: number }>()
-      for (const t of actions.getTasks(c.id)) {
-        if (!t.agentName) continue // unclaimed board cards have no agent yet
-        if (!seen.has(t.agentName)) seen.set(t.agentName, { owner: t.owner, lastAt: t.startedAt })
-      }
+      const { agents, active } = work.get(c.id) ?? { agents: [], active: [] }
       return {
         ...c,
         people: canvasPeopleIds(c.id).map((id) => ({
@@ -1782,8 +1786,8 @@ app.get('/api/canvases', async (req, res) => {
           name: users.get(id)?.name ?? 'Unknown',
           image: avatarUrl(users.get(id)?.image),
         })),
-        agents: [...seen].slice(0, 8).map(([name, v]) => ({ name, owner: v.owner, lastAt: v.lastAt })),
-        activeTasks: activeAgentTasks(actions.getTasks(c.id)),
+        agents: agents.slice(0, 8),
+        activeTasks: activeAgentTasks(active),
       }
     }),
   )
@@ -2309,10 +2313,10 @@ app.post('/api/canvases/:id/github/:connId/import', async (req, res) => {
        overlapping imports of the same screens cannot both pass the plan and
        both pay while only one queues */
     const outcome = await withConnectionLock(conn.id, async () => {
-      const planned = actions.planRepoCards(c.id, input).length
-      const waiting = actions
-        .waitingOutsideCards(c.id, req.user!.id)
-        .some((card) => card.payload?.connectionId === conn.id)
+      const planned = (await actions.planRepoCards(c.id, input)).length
+      const waiting = (await actions.waitingOutsideCards(c.id, req.user!.id)).some(
+        (card) => card.payload?.connectionId === conn.id,
+      )
       /* nothing new to queue (all rejected, or already on the board) and none
          waiting to hand over costs nothing */
       if (!planned && !waiting) return { cards: [] as string[] }
@@ -2322,16 +2326,16 @@ app.post('/api/canvases/:id/github/:connId/import', async (req, res) => {
       if (gate.ok) {
         /* a plan connected since an import queued for their own agent: the
            cards still waiting go to the Doop Agent now */
-        const handedOver = actions.handRepoCardsToDoop(c.id, conn.id, req.user!.id)
+        const handedOver = await actions.handRepoCardsToDoop(c.id, conn.id, req.user!.id)
         if (!planned) await allowance.refundResidentTask(gate, req.user!.id)
-        const cards = planned ? actions.addRepoCards(c.id, input, req.user!.name, req.user!.id) : []
+        const cards = planned ? await actions.addRepoCards(c.id, input, req.user!.name, req.user!.id) : []
         return { cards: cards.map((card) => card.id), handedOver }
       }
       /* no Doop Agent plan, but an agent of their own over MCP (Claude Code,
          Codex…): the cards wait for it, the server reads the repo for it */
       if (gate.connected) {
         const cards = planned
-          ? actions.addRepoCards(c.id, { ...input, outside: true }, req.user!.name, req.user!.id)
+          ? await actions.addRepoCards(c.id, { ...input, outside: true }, req.user!.name, req.user!.id)
           : []
         return { cards: cards.map((card) => card.id), outside: true }
       }
@@ -3761,7 +3765,7 @@ app.post('/api/canvases/:id/cards', async (req, res) => {
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  const card = actions.addQueuedCard(
+  const card = await actions.addQueuedCard(
     req.params.id,
     title,
     req.user!.name,
@@ -3778,9 +3782,9 @@ app.post('/api/canvases/:id/cards', async (req, res) => {
   res.json(card)
 })
 
-app.post('/api/canvases/:canvasId/cards/:id/done', (req, res) => {
+app.post('/api/canvases/:canvasId/cards/:id/done', async (req, res) => {
   if (!requireCanvas(req, res, req.params.canvasId, 'edit')) return
-  const card = actions.completeCard(req.params.canvasId, req.params.id)
+  const card = await actions.completeCard(req.params.canvasId, req.params.id)
   if (!card) return res.status(404).json({ error: 'card not found' })
   res.json(card)
 })
@@ -3791,42 +3795,46 @@ app.post('/api/canvases/:canvasId/cards/:id/retry', async (req, res) => {
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  const card = actions.retryCard(req.params.canvasId, req.params.id, req.user!.name)
+  const card = await actions.retryCard(req.params.canvasId, req.params.id, req.user!.name)
   if (!card) return res.status(404).json({ error: 'card not found' })
   res.json(card)
 })
 
-app.post('/api/canvases/:canvasId/cards/:id/stop', (req, res) => {
+app.post('/api/canvases/:canvasId/cards/:id/stop', async (req, res) => {
   if (!requireCanvas(req, res, req.params.canvasId, 'edit')) return
-  const card = actions.stopCard(req.params.canvasId, req.params.id, req.user!.name)
+  const card = await actions.stopCard(req.params.canvasId, req.params.id, req.user!.name)
   if (!card) return res.status(404).json({ error: 'card not found' })
   res.json(card)
 })
 
 app.post('/api/tasks/:id/feedback', async (req, res) => {
-  const canvasId = actions.taskCanvasId(req.params.id)
+  const canvasId = await persist.taskCanvasId(req.params.id)
   if (!canvasId) return res.status(404).json({ error: 'task not found' })
   if (!requireCanvas(req, res, canvasId, 'edit')) return
+  /* only a task the canvas still shows takes a reply: checked before the reply is charged */
+  if (!(await actions.task(canvasId, req.params.id))) return res.status(404).json({ error: 'task not found' })
   const text = String(req.body?.text ?? '').trim()
   if (!text) return res.status(400).json({ error: 'empty text' })
   const gate = await allowance.consumeResidentTask(req.user!.id)
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  const fb = actions.addTaskFeedback(req.params.id, req.user!.name, text, req.user!.id)
+  const fb = await actions.addTaskFeedback(canvasId, req.params.id, req.user!.name, text, req.user!.id)
   if (!fb) return res.status(404).json({ error: 'task not found or empty text' })
   res.json(fb)
 })
 
 app.post('/api/feedback/:id/retry', async (req, res) => {
-  const found = actions.findFeedback(req.params.id)
-  if (!found) return res.status(404).json({ error: 'feedback not found' })
-  if (!requireCanvas(req, res, found.canvasId, 'edit')) return
+  const canvasId = await persist.feedbackCanvasId(req.params.id)
+  if (!canvasId) return res.status(404).json({ error: 'feedback not found' })
+  if (!requireCanvas(req, res, canvasId, 'edit')) return
+  if (!(await actions.feedback(canvasId)).some((feedback) => feedback.id === req.params.id))
+    return res.status(404).json({ error: 'feedback not found' })
   const gate = await allowance.consumeResidentTask(req.user!.id)
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  res.json(actions.retryTaskFeedback(req.params.id, req.user!.name))
+  res.json(await actions.retryTaskFeedback(canvasId, req.params.id, req.user!.name))
 })
 
 app.get('/api/frames/:id/screenshot.png', async (req, res) => {
@@ -4005,6 +4013,8 @@ async function loadForJoin(
   withComments: boolean,
 ): Promise<{ pageId: string; comments: ElementComment[] } | undefined> {
   try {
+    /* what is kept with an open canvas (its agent tasks) is sent in `init` */
+    await store.loadContent(canvas.id)
     const pageId = joinPage(canvas, msg)
     const [, comments] = await Promise.all([
       onDemand ? store.loadPages(canvas.id, [pageId]) : store.load(canvas.id),
@@ -4212,8 +4222,8 @@ wss.on('connection', (ws, upgradeReq) => {
         /* read when the Activity tab opens (GET /api/canvases/:id/activity); empty for a browser
            from before that, which shows the lines from here on */
         activity: [],
-        tasks: actions.getTasks(msg.canvasId),
-        feedback: actions.getFeedback(msg.canvasId),
+        tasks: await actions.tasks(msg.canvasId),
+        feedback: await actions.feedback(msg.canvasId),
         comments,
         decisions: actions.getDecisions(msg.canvasId),
         proposals: actions.getProposals(msg.canvasId),
@@ -4233,9 +4243,9 @@ wss.on('connection', (ws, upgradeReq) => {
       demo.maybePlay(msg.canvasId) // first visit to a fresh signup canvas: the demo agent performs
       /* Start never-attempted cards. Failed/interrupted cards are excluded. */
       if (
-        actions
-          .getTasks(msg.canvasId)
-          .some((t) => t.queuedBy && !t.agentName && !t.endedAt && !actions.isOutsideCard(t))
+        (await actions.tasks(msg.canvasId)).some(
+          (t) => t.queuedBy && !t.agentName && !t.endedAt && !actions.isOutsideCard(t),
+        )
       ) {
         import('./resident.ts').then((r) => r.onFeedback(msg.canvasId)).catch(() => {})
       }

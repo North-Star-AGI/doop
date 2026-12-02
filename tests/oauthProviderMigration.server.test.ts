@@ -31,10 +31,16 @@ const NEW_TABLES = [
    a migration added after 0067 that creates a table lists it, and any other statement of one
    is taken back by `LATER_UNDO`. */
 const LATER_TABLES = ['cli_agent_preferences']
-/* 0069 swapped the activity index for one on (canvas_id, at) */
+/* 0069 swapped the activity index for one on (canvas_id, at); 0070 did the same for tasks and
+   feedback, and added the index of open tasks */
 const LATER_UNDO = [
   'DROP INDEX "activity_canvas_at_idx"',
   'CREATE INDEX "activity_canvas_idx" ON "activity" USING btree ("canvas_id")',
+  'DROP INDEX "tasks_open_idx"',
+  'DROP INDEX "tasks_canvas_idx"',
+  'DROP INDEX "feedback_canvas_idx"',
+  'CREATE INDEX "tasks_canvas_idx" ON "tasks" USING btree ("canvas_id")',
+  'CREATE INDEX "feedback_canvas_idx" ON "feedback" USING btree ("canvas_id")',
 ]
 
 const HOUR = 60 * 60 * 1000

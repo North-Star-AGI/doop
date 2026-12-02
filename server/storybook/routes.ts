@@ -63,7 +63,7 @@ export function storybookCanvasRouter({ requireCanvas, takeImportSlot }: CanvasR
     }
   })
 
-  router.post<{ id: string }>('/import', (req, res) => {
+  router.post<{ id: string }>('/import', async (req, res) => {
     const canvas = requireCanvas(req, res, req.params.id, 'edit')
     if (!canvas) return
     try {
@@ -75,7 +75,7 @@ export function storybookCanvasRouter({ requireCanvas, takeImportSlot }: CanvasR
       if (!takeImportSlot(req.user!.id)) return res.status(429).json({ error: 'too many imports — wait a minute' })
       const actor = actions.resolveActor({ name: req.user!.name, kind: 'user' })
       const label = `Importing ${picks.length} ${picks.length === 1 ? 'component' : 'components'} from Storybook`
-      const job = startStorybookJob({ canvasId: canvas.id, url, picks, user: person(req), actor }, label)
+      const job = await startStorybookJob({ canvasId: canvas.id, url, picks, user: person(req), actor }, label)
       res.status(202).json({ job: jobView(job) })
     } catch (error) {
       failure(res, error, 'the import could not start')
@@ -100,7 +100,7 @@ export function storybookCanvasRouter({ requireCanvas, takeImportSlot }: CanvasR
       if (!source) return res.status(404).json({ error: 'not found' })
       if (!takeImportSlot(req.user!.id)) return res.status(429).json({ error: 'too many imports — wait a minute' })
       const actor = actions.resolveActor({ name: req.user!.name, kind: 'user' })
-      const job = startStorybookJob(
+      const job = await startStorybookJob(
         {
           canvasId: canvas.id,
           url: source.url,

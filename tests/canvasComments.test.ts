@@ -12,6 +12,7 @@ import { isCanvasComment } from '../shared/comments.ts'
  */
 
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   refreshAssetRefs: () => {},
   saveFrame: () => {},
   saveFrameNow: async () => {},
@@ -128,7 +129,7 @@ describe('addCanvasComment', () => {
     const c = (await place(`@${DEFAULT_ROLE_ID} add a testimonial strip here`))!
     expect(c.forAgent).toBe(true)
     expect(c.targetAgent).toBe(AGENT)
-    expect(actions.pendingWorkAgents(CANVAS.id)).toEqual([AGENT])
+    expect(await actions.pendingWorkAgents(CANVAS.id)).toEqual([AGENT])
     expect(actions.takeAgentCommentsFor(CANVAS.id, AGENT, 'alice').map((x) => x.id)).toEqual([c.id])
   })
 })

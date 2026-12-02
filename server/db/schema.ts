@@ -11,6 +11,7 @@ import {
   jsonb,
   customType,
 } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
 import { open, seal } from '../secretBox.ts'
 import type { CanvasGuide, CanvasPageInfo, FrameApproval } from '../../shared/types.ts'
 import type { AutomationRunState, AutomationTrigger, Schedule, Step } from '../../shared/automations.ts'
@@ -399,7 +400,14 @@ export const tasks = pgTable(
     /** a card's agent answer: the latest run's closing words */
     reply: text('reply'),
   },
-  (t) => [index('tasks_canvas_idx').on(t.canvasId)],
+  (t) => [
+    /* a canvas's newest tasks, read when it opens and for the home list */
+    index('tasks_canvas_idx').on(t.canvasId, t.startedAt),
+    /* the unfinished ones: the home list's active tasks, Live Activities, waiting cards */
+    index('tasks_open_idx')
+      .on(t.canvasId)
+      .where(sql`${t.endedAt} is null`),
+  ],
 )
 
 export const feedback = pgTable(
@@ -428,7 +436,7 @@ export const feedback = pgTable(
     /** the closing words of the run that handled it */
     reply: text('reply'),
   },
-  (t) => [index('feedback_canvas_idx').on(t.canvasId)],
+  (t) => [index('feedback_canvas_idx').on(t.canvasId, t.at)],
 )
 
 export const comments = pgTable(

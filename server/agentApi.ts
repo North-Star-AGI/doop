@@ -110,7 +110,7 @@ const COMPONENT_ISSUE = 'COMPONENT: '
  *  than it was sent (a client then reads it back), `warnings` for what could not be done as
  *  written (an instance of a component that does not exist), `notes` for what it should have
  *  reused, and what people on the canvas asked for meanwhile. */
-function written(frame: Frame, sent: string, actor: Actor) {
+async function written(frame: Frame, sent: string, actor: Actor) {
   const heard = componentWriteNotes(frame, { review: true })
   return {
     frame: summaryOf(frame),
@@ -120,7 +120,7 @@ function written(frame: Frame, sent: string, actor: Actor) {
       .map((note) => note.slice(COMPONENT_ISSUE.length)),
     notes: heard.filter((note) => !note.startsWith(COMPONENT_ISSUE)),
     /* claimed with the write, as the MCP tools claim it */
-    feedback: describeFeedback(frame.canvasId, actions.takeFeedbackFor(frame.canvasId, actor), actor),
+    feedback: await describeFeedback(frame.canvasId, await actions.takeFeedbackFor(frame.canvasId, actor), actor),
   }
 }
 
@@ -242,7 +242,7 @@ export function mountAgentApi(app: express.Express): void {
         if (frame && 'inline' in frame) return fail(res, 422, 'refused', frame.inline)
         if (!frame) return fail(res, 404, 'not_found', 'no frame with that id accessible to this account')
         const headers = headersOf(frame)
-        const answer = written(frame, body, actor)
+        const answer = await written(frame, body, actor)
         return (): void => void res.set(headers).json(answer)
       },
     ),
@@ -283,7 +283,7 @@ export function mountAgentApi(app: express.Express): void {
         if (frame && 'inline' in frame) return fail(res, 422, 'refused', frame.inline)
         if (!frame) return fail(res, 404, 'not_found', 'no canvas with that id accessible to this account')
         const headers = headersOf(frame)
-        const answer = written(frame, body, actor)
+        const answer = await written(frame, body, actor)
         return (): void => void res.status(201).set(headers).json(answer)
       },
     ),

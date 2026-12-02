@@ -5,6 +5,7 @@ import { findBrowserPath, inspectFrame } from '../server/screenshot.ts'
 import type { Frame } from '../shared/types.ts'
 
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},

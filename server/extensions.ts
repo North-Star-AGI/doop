@@ -93,8 +93,8 @@ export interface McpToolHelpers {
   err(message: string): McpToolResult
   text(data: unknown): McpToolResult
   textWithNudge(data: unknown, nudge: string): McpToolResult
-  withFeedback<T extends McpToolResult>(result: T, canvasId: string, actor?: Actor): T
-  withStatusNudge<T extends McpToolResult>(result: T, canvasId: string, actor?: Actor): T
+  withFeedback<T extends McpToolResult>(result: T, canvasId: string, actor?: Actor): Promise<T>
+  withStatusNudge<T extends McpToolResult>(result: T, canvasId: string, actor?: Actor): Promise<T>
   frameSummary(frame: Frame): Record<string, unknown>
   takeImportSlot(key: string): boolean
 }

@@ -10,6 +10,7 @@ import { MAX_DECISION_CHARS } from '../shared/designDecisions.ts'
 import packageJson from '../package.json' with { type: 'json' }
 
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   saveCanvas: () => {},
   saveFrame: () => {},
   saveActivity: (...args: Parameters<typeof saveActivity>) => saveActivity(...args),
