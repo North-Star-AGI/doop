@@ -55,10 +55,14 @@ import {
   applyRename,
   renameInComponents,
   renameTokenRefs,
+  restylesNoFrame,
+  valuesOf,
   type MarkAdvance,
+  type RestyleCause,
   type TokenRename,
 } from './tokenRenames.ts'
 import { withCanvasFaces, withCanvasFacesMidStream, withCanvasStyles } from './canvasFaces.ts'
+import { fontsForCanvas } from './fonts.ts'
 import { sameStored, storedHtml } from './frameCompose.ts'
 import { htmlLoaded } from './frameHtml.ts'
 import { sameAtRest, storesCompactly } from './frameRest.ts'
@@ -3456,14 +3460,16 @@ function renameInCanvasComponents(canvasId: string, rename: TokenRename, actor: 
   )
 }
 
-function restyleTokenFrames(
-  canvasId: string,
-  actor: Actor,
-  rename?: TokenRename,
-  marks: readonly MarkAdvance[] = [],
-): number {
+/** Rewrite every frame whose source the canvas's tokens (and, on a rename, the rename and the
+ *  instance marks it moved) change, as an annotation. Runs in one step on the event loop, so a
+ *  write that names no font reads no frame (`restylesNoFrame`). Returns how many frames changed. */
+function restyleTokenFrames(canvasId: string, actor: Actor, cause: RestyleCause): number {
   const canvas = store.getCanvas(canvasId)
   if (!canvas) return 0
+  const supplies = { tokens: canvas.tokens ?? [], fonts: fontsForCanvas(canvas) }
+  if (restylesNoFrame(cause, supplies, env.DOOP_LEAN_FRAME_STORAGE)) return 0
+  const [rename, marks]: [TokenRename | undefined, readonly MarkAdvance[]] =
+    'rename' in cause ? [cause.rename, cause.marks] : [undefined, []]
   let changed = 0
   for (const frame of [...canvas.frames]) {
     /* an open append stream gets its block, and any rename, with its done chunk */
@@ -3578,7 +3584,7 @@ export const createTokens = atomic(function createTokens(
     store.setTokens(canvasId, accepted, actor.name)
     /* frames that already name the token (a recreate, an agent that wrote
        var() first) start resolving it now */
-    const restyled = restyleTokenFrames(canvasId, actor)
+    const restyled = restyleTokenFrames(canvasId, actor, { values: accepted.flatMap(valuesOf) })
     broadcast(canvasId, {
       type: 'tokens',
       tokens: store.getTokens(canvasId),
@@ -3606,6 +3612,8 @@ export const setTokens = atomic(function setTokens(
   if (!store.getCanvas(canvasId)) return undefined
   const results: TokenResult[] = []
   const renames: TokenRename[] = []
+  /* every value this batch sets, each theme's included: what a font could come from */
+  const written: string[] = []
   let touched = 0
   for (const edit of edits) {
     const tokens = store.getTokens(canvasId)
@@ -3690,6 +3698,7 @@ export const setTokens = atomic(function setTokens(
           description: t.description,
         }))
       if (referencing.length) store.setTokens(canvasId, referencing, actor.name)
+      written.push(...referencing.flatMap(valuesOf))
       renames.push({ kind: 'token', from: name, to: newName })
     }
     store.setTokens(
@@ -3706,14 +3715,18 @@ export const setTokens = atomic(function setTokens(
       ],
       actor.name,
     )
+    written.push(...valuesOf({ value, themes }))
     results.push({ name: newName, result: 'updated' })
     touched++
   }
   if (touched) {
     let restyled = 0
     for (const rename of renames)
-      restyled += restyleTokenFrames(canvasId, actor, rename, renameInCanvasComponents(canvasId, rename, actor))
-    restyled += restyleTokenFrames(canvasId, actor)
+      restyled += restyleTokenFrames(canvasId, actor, {
+        rename,
+        marks: renameInCanvasComponents(canvasId, rename, actor),
+      })
+    restyled += restyleTokenFrames(canvasId, actor, { values: written })
     broadcast(canvasId, {
       type: 'tokens',
       tokens: store.getTokens(canvasId),
@@ -3785,10 +3798,14 @@ export const setTokenThemes = atomic(function setTokenThemes(
   for (const move of moves) {
     store.renameTokenTheme(canvasId, move.from, move.to, actor.name)
     const rename: TokenRename = { kind: 'theme', ...move }
-    restyled += restyleTokenFrames(canvasId, actor, rename, renameInCanvasComponents(canvasId, rename, actor))
+    restyled += restyleTokenFrames(canvasId, actor, {
+      rename,
+      marks: renameInCanvasComponents(canvasId, rename, actor),
+    })
   }
   if (!same) store.setTokenThemes(canvasId, names, actor.name)
-  restyled += restyleTokenFrames(canvasId, actor)
+  /* a theme that leaves takes values out of the token block, and nothing else changes */
+  restyled += restyleTokenFrames(canvasId, actor, { values: [] })
   broadcast(canvasId, { type: 'tokens', tokens: store.getTokens(canvasId), themes: names, actor })
   logActivity(
     canvasId,
