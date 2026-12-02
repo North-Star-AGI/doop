@@ -869,8 +869,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         if (!frame || frame.canvasId !== canvas_id) return noFrame(frame_id)
       }
       arrive(canvas_id, agent_name)
-      const comments = actions
-        .getComments(canvas_id)
+      const comments = (await actions.comments(canvas_id))
         .filter((comment) => frame_id === undefined || comment.frameId === frame_id)
         .filter((comment) => include_resolved || comment.resolvedAt === undefined)
       // Deliberately omit withFeedback: inspecting comments must not claim work.
@@ -893,10 +892,11 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     },
     async ({ canvas_id, comment_id, text: body, agent_name }) => {
       if (!canvasFor(canvas_id, 'comment')) return noCanvas(canvas_id)
-      const found = actions.findComment(comment_id)
+      const found = await actions.comment(comment_id)
       if (!found || found.canvasId !== canvas_id) return noComment(comment_id)
       const canvas = store.getCanvas(canvas_id)
-      if (!body.trim() || !canvas || !actions.openThread(comment_id)) return err('thread resolved or empty text')
+      if (!body.trim() || !canvas || !(await actions.openThread(comment_id)))
+        return err('thread resolved or empty text')
       /* people it tags are emailed; a person's name is never an agent's */
       const mentions = await resolveCommentMentions(canvas, body.trim(), { authorIds: threadAuthorIds(found) })
       /* an @mention commands the resident agent to change frames — the REST
@@ -920,7 +920,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       /* attributed to the agent, billed to the connecting user: the resident
          picks whose model account pays from the requester id, and without one
          it falls back to the canvas owner's — wrong on a shared canvas */
-      const reply = actions.replyToComment(comment_id, body, actor.name, ownerId, 'agent', mentions)
+      const reply = await actions.replyToComment(comment_id, body, actor.name, ownerId, 'agent', mentions)
       if (!reply) {
         /* the thread closed while the meter was being written: give the task back */
         if (gate && ownerId) {

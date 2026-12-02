@@ -16,6 +16,8 @@ vi.mock('../server/db/persist.ts', () => ({
   deleteFrame: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveDecision: () => {},
   saveProposal: () => {},
 }))

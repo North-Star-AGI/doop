@@ -12,6 +12,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -49,7 +51,7 @@ const card = (): AgentTask => ({
 let seen: { canvasId: string; event: import('../server/events.ts').CanvasEvent }[]
 let broadcasts: string[]
 
-beforeEach(() => {
+beforeEach(async () => {
   seen = []
   broadcasts = []
   actions.wire(
@@ -59,10 +61,10 @@ beforeEach(() => {
   actions.hydrateLogs({
     tasks: new Map([[CANVAS, [card()]]]),
     feedback: new Map(),
-    comments: new Map([[CANVAS, []]]),
     decisions: new Map(),
     proposals: new Map(),
   })
+  actions.setComments(CANVAS, [])
   vi.spyOn(store, 'getFrame').mockImplementation((id) => (id === FRAME.id ? FRAME : undefined))
   /* a comment stamps its element's id into the frame: apply it to the fixture */
   vi.spyOn(store, 'updateFrame').mockImplementation((id, patch) => {
@@ -83,8 +85,8 @@ describe('what is an event', () => {
       'alice',
       'alice',
     ))!
-    const reply = actions.replyToComment(root.id, 'Yo', 'Doop', 'alice', 'agent')!
-    actions.resolveComment(root.id, 'alice')
+    const reply = (await actions.replyToComment(root.id, 'Yo', 'Doop', 'alice', 'agent'))!
+    await actions.resolveComment(root.id, 'alice')
     expect(seen.map((s) => s.event.type)).toEqual(['comment.created', 'comment.replied', 'comment.resolved'])
     expect(seen[0]!.event).toMatchObject({ comment: { id: root.id }, frame: { id: 'f1' }, actorKind: 'user' })
     expect(seen[1]!.event).toMatchObject({ comment: { id: reply.id }, actorKind: 'agent' })
@@ -94,23 +96,22 @@ describe('what is an event', () => {
       frame: { id: 'f1' },
     })
     /* resolving an already-resolved thread is not news twice */
-    actions.resolveComment(root.id, 'alice')
+    await actions.resolveComment(root.id, 'alice')
     expect(seen).toHaveLength(3)
   })
 
-  it('a frame being created', () => {
+  it('a frame being created', async () => {
     actions.createFrame(CANVAS, { name: 'Hero' }, alice)
     expect(seen).toEqual([{ canvasId: CANVAS, event: { type: 'frame.created', frame: FRAME, actor: alice } }])
   })
 
-  it('a board card finishing or failing — once', () => {
+  it('a board card finishing or failing — once', async () => {
     actions.completeCard(CANVAS, 't1')
     actions.completeCard(CANVAS, 't1')
     expect(seen.map((s) => s.event.type)).toEqual(['task.completed'])
     actions.hydrateLogs({
       tasks: new Map([[CANVAS, [card()]]]),
       feedback: new Map(),
-      comments: new Map(),
       decisions: new Map(),
       proposals: new Map(),
     })

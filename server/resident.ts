@@ -207,7 +207,9 @@ async function sweep(canvasId: string) {
   let release = () => {}
   try {
     /* only a canvas with work is loaded: wake() sweeps every canvas a person
-       can edit, and loading them all would undo the per-canvas load */
+       can edit, and loading them all would undo the per-canvas load. Its
+       comments are read when one of them asks an agent for work */
+    await actions.loadAgentComments(canvasId)
     if (!actions.pendingWorkAgents(canvasId).length) return
     await store.load(canvasId)
     release = store.hold(canvasId)
@@ -1216,7 +1218,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
     if (canceled()) return 'ran'
     if (finished && !blockedWebsiteAccess && !noMutation && !unverifiedMutation) {
       for (const f of claimed) actions.completeTaskFeedback(f.id)
-      settleComments(canvasId, comments, actor, { ok: true, summary }, runState)
+      await settleComments(canvasId, comments, actor, { ok: true, summary }, runState)
       /* a card moves to the next agent in its pipeline, or finishes here */
       for (const c of cards) actions.advanceCard(canvasId, c.id, actor)
     } else {
@@ -1245,7 +1247,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
         reason = `${role.name} changed a frame but could not verify it. Retry when you are ready.`
       }
       for (const f of claimed) actions.failTaskFeedback(f.id, reason)
-      settleComments(canvasId, comments, actor, { ok: false, reason }, runState)
+      await settleComments(canvasId, comments, actor, { ok: false, reason }, runState)
       for (const c of cards) {
         actions.failCard(canvasId, c.id, reason)
       }
@@ -1267,7 +1269,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
  * the agent would otherwise be commanding itself (or a colleague) through
  * its own reply. `awaiting` marks the thread as waiting on the person.
  */
-export function replyInThread(
+export async function replyInThread(
   canvasId: string,
   commentId: string,
   text: string,
@@ -1276,15 +1278,15 @@ export function replyInThread(
   awaiting = false,
   /** the people it may tag (server/canvasPeople.ts commentPeople) */
   people: readonly Mentionable[] = [],
-): { ok: true; reply: ElementComment } | { ok: false; error: string } {
+): Promise<{ ok: true; reply: ElementComment } | { ok: false; error: string }> {
   /* agents' @mentions become plain names; people's stay, and are emailed */
   const clean = withoutAgentMentions(text, actions.canvasRoster(canvasId), people).trim()
   if (!clean) return { ok: false, error: 'empty reply' }
-  const found = actions.findComment(commentId)
+  const found = await actions.comment(commentId)
   if (!found || found.canvasId !== canvasId) return { ok: false, error: 'no such comment on this canvas' }
-  const open = actions.openThread(commentId)
+  const open = await actions.openThread(commentId)
   if (!open) return { ok: false, error: 'thread resolved, or its frame is gone' }
-  const reply = actions.replyToComment(
+  const reply = await actions.replyToComment(
     commentId,
     clean,
     actor.name,
@@ -1308,7 +1310,7 @@ export type CommentOutcome = { ok: true; summary: string } | { ok: false; reason
  * comment failed for a retry. A thread the agent is waiting on an answer in
  * is handed back to the person instead, open and unclaimed.
  */
-export function settleComments(
+export async function settleComments(
   canvasId: string,
   comments: ElementComment[],
   actor: Actor,
@@ -1326,10 +1328,10 @@ export function settleComments(
     const answered = outcome.ok && runState.repliedThreads.has(rootId)
     if (words && !answered && !told.has(rootId)) {
       told.add(rootId)
-      const posted = replyInThread(canvasId, c.id, words, actor, runState)
+      const posted = await replyInThread(canvasId, c.id, words, actor, runState)
       if (!posted.ok) console.warn(`[resident] could not reply in thread ${rootId}: ${posted.error}`)
     }
-    if (outcome.ok) actions.resolveComment(c.id, actor.name)
+    if (outcome.ok) await actions.resolveComment(c.id, actor.name)
     else actions.failComment(c.id, outcome.reason)
   }
 }
@@ -2573,10 +2575,19 @@ async function runResidentTool(
       case 'reply_to_comment': {
         const awaiting = (block.input as { awaiting_answer?: unknown }).awaiting_answer === true
         const commentId = String(input.comment_id ?? '')
-        const thread = actions.findComment(commentId)
+        /* a run about a card may answer a thread whose comments are not in memory yet: read here */
+        const thread = await actions.comment(commentId)
         const canvas = store.getCanvas(canvasId)
         const people = canvas && thread ? await commentPeople(canvas, threadAuthorIds(thread)) : []
-        const posted = replyInThread(canvasId, commentId, String(input.text ?? ''), actor, runState, awaiting, people)
+        const posted = await replyInThread(
+          canvasId,
+          commentId,
+          String(input.text ?? ''),
+          actor,
+          runState,
+          awaiting,
+          people,
+        )
         if (!posted.ok) return fail(posted.error)
         return ok(
           awaiting

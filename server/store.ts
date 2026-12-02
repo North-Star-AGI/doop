@@ -352,14 +352,19 @@ class Store {
    *  landed (memory holds revisions the table does not have yet). */
   private evictRevisions(idleMs: number, now: number) {
     for (const [canvasId, usedAt] of this.revisionsUsed) {
-      if (now - usedAt < idleMs || this.pagesUsed.has(canvasId) || this.loads.has(canvasId)) continue
-      if (this.holds.has(canvasId) || persist.componentWritePending(canvasId)) continue
-      const inUse = this.inUse(canvasId)
-      if (inUse === true || (inUse && inUse.size)) continue
+      if (now - usedAt < idleMs || this.isBusy(canvasId) || persist.componentWritePending(canvasId)) continue
       /* the next read sets persist's note of what is filed for it afresh */
       for (const def of this.canvases.get(canvasId)?.components ?? []) def.history = []
       this.revisionsUsed.delete(canvasId)
     }
+  }
+
+  /** Is the canvas still in use: a page of it in memory, or something reading, holding or using
+   *  it (a room, an agent, a stream)? What is kept with an open canvas waits until it is not. */
+  isBusy(canvasId: string): boolean {
+    if (this.pagesUsed.has(canvasId) || this.loads.has(canvasId) || this.holds.has(canvasId)) return true
+    const inUse = this.inUse(canvasId)
+    return inUse === true || (!!inUse && inUse.size > 0)
   }
 
   /** What a write to these frames may read: their pages, and every component

@@ -173,6 +173,7 @@ import type {
   Actor,
   Canvas,
   ClientMessage,
+  ElementComment,
   Frame,
   Presence,
   ServerMessage,
@@ -741,7 +742,12 @@ app.get('/healthz', (_req, res) => res.json({ ok: true }))
 /* how many canvases have their frame HTML in memory (store.load / evictIdle), and the database
    writes that failed since boot, by table (persist.writeFailureCounts) */
 app.get('/healthz/store', (_req, res) => {
-  res.json({ ...store.stats(), writeFailures: persist.writeFailureCounts() })
+  res.json({
+    ...store.stats(),
+    /* canvases with their comments in memory (actions.comments) */
+    comments: actions.commentsInMemory(),
+    writeFailures: persist.writeFailureCounts(),
+  })
 })
 
 /* every request is one operation: the component engine's work budget is counted against
@@ -1326,14 +1332,20 @@ const framesOfCanvas = (canvasId: string, frameIds: readonly string[]): LoadTarg
   scope: store.framesScope(canvasId, frameIds),
 })
 
-function loadFirst(target: (req: express.Request) => LoadTarget | undefined): express.RequestHandler {
+function loadFirst(
+  target: (req: express.Request) => LoadTarget | undefined | Promise<LoadTarget | undefined>,
+): express.RequestHandler {
   return (req, res, next) => {
+    const load = (found: LoadTarget | undefined) => {
+      if (!found) return next()
+      found.load().then(() => {
+        res.once('close', store.hold(found.canvasId, found.scope))
+        next()
+      }, next)
+    }
     const found = target(req)
-    if (!found) return next()
-    found.load().then(() => {
-      res.once('close', store.hold(found.canvasId, found.scope))
-      next()
-    }, next)
+    if (found instanceof Promise) found.then(load, next)
+    else load(found)
   }
 }
 
@@ -1388,9 +1400,10 @@ function frameRouteTarget(req: express.Request): LoadTarget | undefined {
 }
 
 /** What a comment route reads: the frame it is pinned to and the frame a
- *  move takes it to (an element's id is stamped there). A canvas comment reads none. */
-function commentRouteTarget(req: express.Request): LoadTarget | undefined {
-  const comment = actions.findComment(String(req.params.id))
+ *  move takes it to (an element's id is stamped there). A canvas comment reads none.
+ *  Finding the comment reads its canvas's comments when they are not in memory. */
+async function commentRouteTarget(req: express.Request): Promise<LoadTarget | undefined> {
+  const comment = await actions.comment(String(req.params.id))
   if (!comment) return undefined
   const canvasId = comment.canvasId
   const moveTo = (req.body as { frameId?: unknown } | undefined)?.frameId
@@ -3515,7 +3528,7 @@ app.post('/api/canvases/:id/comments', async (req, res) => {
       return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
     }
   }
-  const comment = actions.addCanvasComment(
+  const comment = await actions.addCanvasComment(
     canvas.id,
     { pageId, x: Number(x), y: Number(y), text: body, mentions },
     req.user!.name,
@@ -3535,12 +3548,12 @@ app.post('/api/canvases/:id/comments', async (req, res) => {
 })
 
 app.post('/api/comments/:id/replies', async (req, res) => {
-  const found = actions.findComment(req.params.id)
+  const found = await actions.comment(req.params.id)
   if (!found) return res.status(404).json({ error: 'comment not found' })
   if (!requireCanvas(req, res, found.canvasId, 'comment')) return
   const text = String(req.body?.text ?? '').trim()
   const canvas = store.getCanvas(found.canvasId)
-  if (!text || !canvas || !actions.openThread(req.params.id)) {
+  if (!text || !canvas || !(await actions.openThread(req.params.id))) {
     return res.status(404).json({ error: 'thread resolved or empty text' })
   }
   const mentions = await resolveCommentMentions(canvas, text, {
@@ -3556,7 +3569,7 @@ app.post('/api/comments/:id/replies', async (req, res) => {
       return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
     }
   }
-  const reply = actions.replyToComment(req.params.id, text, req.user!.name, req.user!.id, 'user', mentions)
+  const reply = await actions.replyToComment(req.params.id, text, req.user!.name, req.user!.id, 'user', mentions)
   if (!reply) {
     /* the thread closed while the meter was being written: give the task
        back — a failed refund is logged, never turned into a 500 */
@@ -3570,11 +3583,11 @@ app.post('/api/comments/:id/replies', async (req, res) => {
   res.json(reply)
 })
 
-app.post('/api/comments/:id/resolve', (req, res) => {
-  const found = actions.findComment(req.params.id)
+app.post('/api/comments/:id/resolve', async (req, res) => {
+  const found = await actions.comment(req.params.id)
   if (!found) return res.status(404).json({ error: 'comment not found' })
   if (!requireCanvas(req, res, found.canvasId, 'comment')) return
-  res.json(actions.resolveComment(req.params.id, req.user!.name))
+  res.json(await actions.resolveComment(req.params.id, req.user!.name))
 })
 
 /* drag a thread's pin somewhere else: onto an element, a frame as a whole
@@ -3583,7 +3596,7 @@ app.post('/api/comments/:id/resolve', (req, res) => {
 app.patch(
   '/api/comments/:id/anchor',
   writeRoute(async (req, res) => {
-    const found = actions.findComment(req.params.id)
+    const found = await actions.comment(req.params.id)
     if (!found) return res.status(404).json({ error: 'comment not found' })
     if (!requireCanvas(req, res, found.canvasId, 'comment')) return
     const { frameId, selector, elementId, snippet, pageId, x, y, elementOrigin } = req.body ?? {}
@@ -3610,14 +3623,14 @@ app.patch(
 )
 
 app.post('/api/comments/:id/retry', async (req, res) => {
-  const found = actions.findComment(req.params.id)
+  const found = await actions.comment(req.params.id)
   if (!found) return res.status(404).json({ error: 'comment not found' })
   if (!requireCanvas(req, res, found.canvasId, 'edit')) return
   const gate = await allowance.consumeResidentTask(req.user!.id)
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  res.json(actions.retryComment(req.params.id, req.user!.name))
+  res.json(await actions.retryComment(req.params.id, req.user!.name))
 })
 
 /* Import one page immediately, or discover + import a user-reviewed set of
@@ -3978,18 +3991,30 @@ stopIntake = () => {
    no cursor, nothing it sends is relayed) and without the team's
    conversation (GUEST_HIDDEN). Anything else — a private canvas, a missing
    one — is the same 4401, so the sign-in screen does not reveal which. */
-/** Load a canvas for a join; false (and the socket closed) when it cannot be
- *  read. The browser retries on any close it does not know, so a canvas whose
- *  storage is briefly away opens once it answers, instead of the socket
- *  staying open with no `init` and the person looking at an empty canvas. */
-async function loadForJoin(ws: WebSocket, canvasId: string, pageId: string, onDemand: boolean): Promise<boolean> {
+/** Load a canvas for a join and answer the page it opens on; undefined (and the
+ *  socket closed) when it cannot be read. The browser retries on any close it
+ *  does not know, so a canvas whose storage is briefly away opens once it
+ *  answers, instead of the socket staying open with no `init` and the person
+ *  looking at an empty canvas. */
+async function loadForJoin(
+  ws: WebSocket,
+  canvas: Canvas,
+  msg: { pageId?: unknown; frameId?: unknown },
+  onDemand: boolean,
+  /** a member's join: the canvas's comments are shown as it opens, read beside its page */
+  withComments: boolean,
+): Promise<{ pageId: string; comments: ElementComment[] } | undefined> {
   try {
-    await (onDemand ? store.loadPages(canvasId, [pageId]) : store.load(canvasId))
-    return true
+    const pageId = joinPage(canvas, msg)
+    const [, comments] = await Promise.all([
+      onDemand ? store.loadPages(canvas.id, [pageId]) : store.load(canvas.id),
+      withComments ? actions.comments(canvas.id) : [],
+    ])
+    return { pageId, comments }
   } catch (error) {
-    console.error('[room] could not load canvas for a join', canvasId, error)
+    console.error('[room] could not load canvas for a join', canvas.id, error)
     if (ws.readyState === WebSocket.OPEN) ws.close(1011, 'canvas could not be loaded')
-    return false
+    return undefined
   }
 }
 
@@ -4108,8 +4133,8 @@ wss.on('connection', (ws, upgradeReq) => {
         /* only a canvas the guest may open is loaded for them, and only the page it opens on */
         let pageId: string | undefined
         if (canvas && guestCanvasRole(canvas)) {
-          pageId = joinPage(canvas, msg)
-          if (!(await loadForJoin(ws, msg.canvasId, pageId, onDemand))) return
+          pageId = (await loadForJoin(ws, canvas, msg, onDemand, false))?.pageId
+          if (pageId === undefined) return
           canvas = store.getCanvas(msg.canvasId)
         }
         if (ws.readyState !== WebSocket.OPEN) return
@@ -4130,8 +4155,10 @@ wss.on('connection', (ws, upgradeReq) => {
         return
       }
       /* only the page the browser opens on is read; it asks for others as it opens them */
-      const pageId = joinPage(canvas, msg)
-      if (!(await loadForJoin(ws, msg.canvasId, pageId, onDemand))) return
+      const joined = await loadForJoin(ws, canvas, msg, onDemand, true)
+      if (!joined) return
+      /* the canvas's comments as they are in memory: the list stays current until it is sent */
+      const { pageId, comments } = joined
       /* a socket that closed while it waited must not join: its close
          already ran, so it would sit in the room and pin the canvas */
       if (ws.readyState !== WebSocket.OPEN) return
@@ -4187,7 +4214,7 @@ wss.on('connection', (ws, upgradeReq) => {
         activity: [],
         tasks: actions.getTasks(msg.canvasId),
         feedback: actions.getFeedback(msg.canvasId),
-        comments: actions.getComments(msg.canvasId),
+        comments,
         decisions: actions.getDecisions(msg.canvasId),
         proposals: actions.getProposals(msg.canvasId),
         selfColor: presence.color,
@@ -4309,6 +4336,8 @@ server.listen({ port: PORT, host: HOST }, () => {
     () => {
       const dropped = store.evictIdle(env.CANVAS_IDLE_MS)
       if (dropped) console.log(`[store] dropped the frame HTML of ${dropped} idle page(s)`)
+      /* after the pages: a canvas's comments go once it is idle */
+      actions.evictIdleComments(env.CANVAS_IDLE_MS)
     },
     Math.min(60_000, Math.max(1_000, env.CANVAS_IDLE_MS / 2)),
   ).unref()

@@ -3,7 +3,19 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { nanoid } from 'nanoid'
-import { and, desc, eq, getTableColumns, getTableName, inArray, lt, sql } from 'drizzle-orm'
+import {
+  and,
+  desc,
+  eq,
+  getTableColumns,
+  getTableName,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  notInArray,
+  sql,
+} from 'drizzle-orm'
 import type { PgTable } from 'drizzle-orm/pg-core'
 import { db } from './index.ts'
 import * as t from './schema.ts'
@@ -444,8 +456,12 @@ export function writeFailureCounts(): Record<string, { failed: number; gaveUp: n
  *  when it fails. `id` names the row within its table. */
 function queueRowWrite(table: PgTable, id: string, canvasId: string | undefined, write: () => Promise<unknown>) {
   const name = getTableName(table)
-  swallow(inRowOrder(table, id, canvasId, () => writeRow(name, id, write)))
+  swallow(inRowOrder(table, id, canvasId, () => writeRow(name, id, canvasId, write)))
 }
+
+/** Rows whose last background write was given up (`table\0id` -> its canvas): memory holds what
+ *  the row lacks, until a later write of it lands. */
+const rowsUnfiled = new Map<string, string | undefined>()
 
 /** Run `write` in the row's order: after the writes queued for it so far, before later ones.
  *  Its result is the caller's, a failure included; the row's next write runs either way. An
@@ -462,16 +478,19 @@ function inRowOrder<T>(table: PgTable, id: string, canvasId: string | undefined,
   return result
 }
 
-async function writeRow(table: string, id: string, write: () => Promise<unknown>) {
+async function writeRow(table: string, id: string, canvasId: string | undefined, write: () => Promise<unknown>) {
+  const key = `${table}\0${id}`
   for (let attempt = 0; ; attempt++) {
     try {
       await write()
+      rowsUnfiled.delete(key)
       return
     } catch (error) {
       const wait = WRITE_RETRIES_MS[attempt]
       noteFailedWrite(table, wait === undefined)
       if (wait === undefined) {
         console.error(`[db] ${table} write failed for good: ${id}`, error)
+        rowsUnfiled.set(key, canvasId)
         return
       }
       console.error(`[db] ${table} write failed, retrying in ${wait}ms: ${id}`, error)
@@ -1429,7 +1448,12 @@ export function saveComment(c: ElementComment) {
 /** The comment's write, for a caller that must know it landed. */
 export function saveCommentNow(c: ElementComment): Promise<void> {
   /* in the comment row's order, like its background saves */
-  return awaited(inRowOrder(t.comments, c.id, c.canvasId, () => writeComment(c)))
+  return awaited(
+    inRowOrder(t.comments, c.id, c.canvasId, async () => {
+      await writeComment(c)
+      rowsUnfiled.delete(`${getTableName(t.comments)}\0${c.id}`)
+    }),
+  )
 }
 
 async function writeComment(c: ElementComment): Promise<void> {
@@ -1484,6 +1508,103 @@ async function writeComment(c: ElementComment): Promise<void> {
         resolvedAt: row.resolvedAt,
       },
     })
+}
+
+/* A canvas's comments are read into memory when the canvas is in use (actions.comments) and
+   dropped when it is left; boot reads none. What spans canvases asks the table. */
+
+/** How many comments of a canvas memory keeps, newest first. */
+const COMMENTS_KEPT = 100
+
+function commentOf(row: typeof t.comments.$inferSelect): ElementComment {
+  return {
+    id: row.id,
+    canvasId: row.canvasId,
+    ...(row.frameId != null ? { frameId: row.frameId } : {}),
+    ...(row.elementId != null ? { elementId: row.elementId } : {}),
+    ...(row.elementOrigin != null ? { elementOrigin: row.elementOrigin } : {}),
+    snippet: row.snippet,
+    ...(row.pageId != null ? { pageId: row.pageId } : {}),
+    ...(row.x != null ? { x: row.x } : {}),
+    ...(row.y != null ? { y: row.y } : {}),
+    from: row.fromName,
+    ...(row.fromUserId != null ? { fromUserId: row.fromUserId } : {}),
+    text: row.text,
+    at: row.at,
+    ...(row.forAgent ? { forAgent: true } : {}),
+    ...(row.targetAgent != null ? { targetAgent: row.targetAgent } : {}),
+    ...(row.claimedBy != null ? { claimedBy: row.claimedBy } : {}),
+    ...(row.claimedAt != null ? { claimedAt: row.claimedAt } : {}),
+    ...(row.failedAt != null ? { failedAt: row.failedAt } : {}),
+    ...(row.failureReason != null ? { failureReason: row.failureReason } : {}),
+    ...(row.resolvedBy != null ? { resolvedBy: row.resolvedBy } : {}),
+    ...(row.resolvedAt != null ? { resolvedAt: row.resolvedAt } : {}),
+    ...(row.parentId != null ? { parentId: row.parentId } : {}),
+  }
+}
+
+/** A canvas's newest `COMMENTS_KEPT` comments, newest first, with the writes still on their way. */
+export async function readComments(canvasId: string): Promise<ElementComment[]> {
+  await pendingRowWrites(canvasId, t.comments)
+  const rows = await db
+    .select()
+    .from(t.comments)
+    .where(eq(t.comments.canvasId, canvasId))
+    .orderBy(desc(t.comments.at))
+    .limit(COMMENTS_KEPT)
+  return rows.map(commentOf)
+}
+
+/** Is a comment write of this canvas queued, in flight, or given up with no later one landed?
+ *  Then memory holds what the table does not, and its comments stay in memory. */
+export function commentWritePending(canvasId: string): boolean {
+  const prefix = `${getTableName(t.comments)}\0`
+  for (const [key, queued] of rowWrites) if (queued.canvasId === canvasId && key.startsWith(prefix)) return true
+  for (const [key, of] of rowsUnfiled) if (of === canvasId && key.startsWith(prefix)) return true
+  return false
+}
+
+/** The canvas a comment is on, by its id alone (a link, a route), or undefined for none. */
+export async function readCommentCanvas(commentId: string): Promise<string | undefined> {
+  await rowWrites.get(`${getTableName(t.comments)}\0${commentId}`)?.write
+  const [row] = await db.select({ canvasId: t.comments.canvasId }).from(t.comments).where(eq(t.comments.id, commentId))
+  return row?.canvasId
+}
+
+/** Does a comment on this canvas ask an agent for work nobody has taken yet? */
+export async function hasOpenAgentComments(canvasId: string): Promise<boolean> {
+  await pendingRowWrites(canvasId, t.comments)
+  const [row] = await db
+    .select({ id: t.comments.id })
+    .from(t.comments)
+    .where(
+      and(
+        eq(t.comments.canvasId, canvasId),
+        eq(t.comments.forAgent, true),
+        isNull(t.comments.claimedBy),
+        isNull(t.comments.failedAt),
+        isNull(t.comments.resolvedAt),
+      ),
+    )
+    .limit(1)
+  return !!row
+}
+
+/** At boot: a request an agent had claimed but not finished when the process stopped will not
+ *  be finished, so it is failed, for the person to retry. Then the comments still anchored by a
+ *  positional CSS path from before element ids: comment id -> that path. */
+async function bootComments(): Promise<Map<string, string>> {
+  await db
+    .update(t.comments)
+    .set({ failedAt: Date.now(), failureReason: 'The agent stopped before finishing. Retry when you are ready.' })
+    .where(and(isNotNull(t.comments.claimedBy), isNull(t.comments.resolvedAt), isNull(t.comments.failedAt)))
+  const legacy = await db
+    .select({ id: t.comments.id, selector: t.comments.selector })
+    .from(t.comments)
+    .where(
+      and(isNull(t.comments.elementId), isNotNull(t.comments.frameId), notInArray(t.comments.selector, ['', 'body'])),
+    )
+  return new Map(legacy.flatMap(({ id, selector }) => (selector ? [[id, selector] as const] : [])))
 }
 
 /* Activity lines are never held in memory: each is written here and sent to the canvas's room
@@ -1642,7 +1763,6 @@ export interface Hydrated {
   canvases: Canvas[]
   tasks: Map<string, AgentTask[]> // canvasId -> newest first
   feedback: Map<string, TaskFeedback[]>
-  comments: Map<string, ElementComment[]>
   /** comment id -> the positional CSS path an element comment was anchored
    *  by before element ids; `backfillElementIds` turns each into a stamp */
   legacyCommentSelectors: Map<string, string>
@@ -1661,7 +1781,7 @@ export async function hydrate(): Promise<Hydrated> {
     frameRows,
     taskRows,
     feedbackRows,
-    commentRows,
+    legacyCommentSelectors,
     guidelineRows,
     componentRows,
     tokenRows,
@@ -1676,7 +1796,7 @@ export async function hydrate(): Promise<Hydrated> {
     db.select(frameMetaColumns).from(t.frames),
     db.select().from(t.tasks).orderBy(desc(t.tasks.startedAt)),
     db.select().from(t.feedback).orderBy(desc(t.feedback.at)),
-    db.select().from(t.comments).orderBy(desc(t.comments.at)),
+    bootComments(),
     db.select().from(t.guidelines).orderBy(t.guidelines.name),
     db.select(componentColumns).from(t.components).orderBy(t.components.name),
     db.select().from(t.designTokens).orderBy(t.designTokens.order, t.designTokens.name),
@@ -1876,48 +1996,6 @@ export async function hydrate(): Promise<Hydrated> {
     feedback.set(row.canvasId, list)
   }
 
-  const comments = new Map<string, ElementComment[]>()
-  const legacyCommentSelectors = new Map<string, string>()
-  for (const row of commentRows) {
-    const list = comments.get(row.canvasId) ?? []
-    if (list.length >= LOG_CAP) continue
-    if (row.elementId == null && row.frameId != null && row.selector && row.selector !== 'body') {
-      legacyCommentSelectors.set(row.id, row.selector)
-    }
-    const interrupted = row.claimedBy != null && row.resolvedAt == null && row.failedAt == null
-    const failedAt = row.failedAt ?? (interrupted ? now : undefined)
-    const failureReason = row.failureReason ?? (interrupted ? interruptedReason : undefined)
-    if (interrupted)
-      queueRowWrite(t.comments, row.id, row.canvasId, () =>
-        db.update(t.comments).set({ failedAt, failureReason }).where(eq(t.comments.id, row.id)),
-      )
-    list.push({
-      id: row.id,
-      canvasId: row.canvasId,
-      ...(row.frameId != null ? { frameId: row.frameId } : {}),
-      ...(row.elementId != null ? { elementId: row.elementId } : {}),
-      ...(row.elementOrigin != null ? { elementOrigin: row.elementOrigin } : {}),
-      snippet: row.snippet,
-      ...(row.pageId != null ? { pageId: row.pageId } : {}),
-      ...(row.x != null ? { x: row.x } : {}),
-      ...(row.y != null ? { y: row.y } : {}),
-      from: row.fromName,
-      ...(row.fromUserId != null ? { fromUserId: row.fromUserId } : {}),
-      text: row.text,
-      at: row.at,
-      ...(row.forAgent ? { forAgent: true } : {}),
-      ...(row.targetAgent != null ? { targetAgent: row.targetAgent } : {}),
-      ...(row.claimedBy != null ? { claimedBy: row.claimedBy } : {}),
-      ...(row.claimedAt != null ? { claimedAt: row.claimedAt } : {}),
-      ...(failedAt !== undefined ? { failedAt } : {}),
-      ...(failureReason !== undefined ? { failureReason } : {}),
-      ...(row.resolvedBy != null ? { resolvedBy: row.resolvedBy } : {}),
-      ...(row.resolvedAt != null ? { resolvedAt: row.resolvedAt } : {}),
-      ...(row.parentId != null ? { parentId: row.parentId } : {}),
-    })
-    comments.set(row.canvasId, list)
-  }
-
   const decisions = new Map<string, DesignDecision[]>()
   for (const row of decisionRows) {
     const list = decisions.get(row.canvasId) ?? []
@@ -1955,7 +2033,7 @@ export async function hydrate(): Promise<Hydrated> {
     proposals.set(row.canvasId, list)
   }
 
-  return { canvases, tasks, feedback, comments, legacyCommentSelectors, decisions, proposals }
+  return { canvases, tasks, feedback, legacyCommentSelectors, decisions, proposals }
 }
 
 /** One-time import of the pre-DB data/store.json so existing canvases survive. */

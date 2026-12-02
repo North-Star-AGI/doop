@@ -10,6 +10,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -123,7 +125,6 @@ describe('a harness run that does not succeed', () => {
     actions.hydrateLogs({
       tasks: new Map([[CANVAS, [card]]]),
       feedback: new Map(),
-      comments: new Map(),
       decisions: new Map(),
       proposals: new Map(),
     })

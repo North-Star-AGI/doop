@@ -16,6 +16,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -164,7 +166,6 @@ describe('openFeedbackFor', () => {
     actions.hydrateLogs({
       tasks: empty,
       feedback: new Map([['c-open', [entry]]]),
-      comments: empty,
       decisions: empty,
       proposals: empty,
     })

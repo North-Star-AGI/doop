@@ -8,6 +8,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -171,10 +173,10 @@ describe('work addressed to an agent the canvas no longer has', () => {
     actions.hydrateLogs({
       tasks: new Map(),
       feedback: new Map([[CANVAS, [{ ...reply }]]]),
-      comments: new Map([[CANVAS, [{ ...comment }]]]),
       decisions: new Map(),
       proposals: new Map(),
     })
+    actions.setComments(CANVAS, [{ ...comment }])
     expect(actions.pendingWorkAgents(CANVAS)).toEqual([DEFAULT_ROLE_NAME])
     expect(actions.takeAgentCommentsFor(CANVAS, DEFAULT_ROLE_NAME).map((c) => c.id)).toEqual(['c1'])
     expect(actions.takeFeedbackFor(CANVAS, { name: DEFAULT_ROLE_NAME }).map((f) => f.id)).toEqual(['f1'])
@@ -185,7 +187,6 @@ describe('work addressed to an agent the canvas no longer has', () => {
     actions.hydrateLogs({
       tasks: new Map(),
       feedback: new Map([[CANVAS, [open('outside')]]]),
-      comments: new Map(),
       decisions: new Map(),
       proposals: new Map(),
     })
@@ -197,7 +198,6 @@ describe('work addressed to an agent the canvas no longer has', () => {
     actions.hydrateLogs({
       tasks: new Map(),
       feedback: new Map([[CANVAS, [open('resident')]]]),
-      comments: new Map(),
       decisions: new Map(),
       proposals: new Map(),
     })

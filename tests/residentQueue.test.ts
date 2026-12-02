@@ -7,6 +7,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -72,10 +74,10 @@ function seed(opts: { tasks?: AgentTask[]; feedback?: TaskFeedback[]; comments?:
   actions.hydrateLogs({
     tasks: new Map([[CANVAS, opts.tasks ?? []]]),
     feedback: new Map([[CANVAS, opts.feedback ?? []]]),
-    comments: new Map([[CANVAS, opts.comments ?? []]]),
     decisions: new Map(),
     proposals: new Map(),
   })
+  actions.setComments(CANVAS, opts.comments ?? [])
 }
 
 beforeEach(() => {

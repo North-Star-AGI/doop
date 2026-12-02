@@ -231,13 +231,11 @@ function dropKey<K, V>(map: Map<K, V>, key: K) {
 export function hydrateLogs(data: {
   tasks: Map<string, AgentTask[]>
   feedback: Map<string, TaskFeedback[]>
-  comments: Map<string, ElementComment[]>
   decisions: Map<string, DesignDecision[]>
   proposals: Map<string, MemoryProposal[]>
 }) {
   for (const [canvasId, list] of data.tasks) taskLog.set(canvasId, list)
   for (const [canvasId, list] of data.feedback) feedbackLog.set(canvasId, list)
-  for (const [canvasId, list] of data.comments) commentLog.set(canvasId, list)
   for (const [canvasId, list] of data.decisions) decisionLog.set(canvasId, list)
   for (const [canvasId, list] of data.proposals) proposalLog.set(canvasId, list)
   failInterruptedWork()
@@ -272,15 +270,7 @@ function failInterruptedWork() {
       }
     }
   }
-  for (const [, list] of commentLog) {
-    for (const c of list) {
-      if (c.claimedBy && !c.resolvedAt && !c.failedAt) {
-        c.failedAt = now
-        c.failureReason = reason
-        persist.saveComment(c)
-      }
-    }
-  }
+  /* comments an agent was answering are failed in the table at boot (persist.hydrate) */
 }
 
 /** One line of a canvas's activity: stored, and sent to its room, once the operation commits.
@@ -834,14 +824,104 @@ export function retryTaskFeedback(feedbackId: string, by: string): TaskFeedback 
 /* resident agent; the rest are notes for the humans in the room.      */
 /* ------------------------------------------------------------------ */
 
+/*
+ * A canvas's comments are in memory while the canvas is in use, not from boot, and dropped by
+ * `evictIdleComments` once the canvas has been left alone. Code outside this module reaches them
+ * only through what reads them first when they are not in memory: `comments` (a canvas's),
+ * `comment` (one, by id) and the changes below (post, reply, resolve, move, retry), so it can
+ * never see a canvas's comments as missing. Once read, everything works on memory,
+ * synchronously, so posting or resolving on an open canvas never waits on the database; inside
+ * this module `loadedComments` / `loadedComment` read what is in memory, after a load.
+ */
 const commentLog = new Map<string, ElementComment[]>() // canvasId -> entries (newest first)
+/** canvases with their comments in memory -> when something last asked for them; and the reads in flight */
+const commentsUsed = new Map<string, number>()
+const commentsReading = new Map<string, Promise<void>>()
 
-export function getComments(canvasId: string): ElementComment[] {
+/** The canvas's comments in memory, read from the database the first time something needs
+ *  them and shared by concurrent calls. */
+function loadComments(canvasId: string): Promise<void> {
+  if (commentLog.has(canvasId)) {
+    commentsUsed.set(canvasId, Date.now())
+    return Promise.resolve()
+  }
+  let reading = commentsReading.get(canvasId)
+  if (!reading) {
+    reading = persist
+      .readComments(canvasId)
+      .then((list) => {
+        /* a canvas deleted while it was read keeps nothing */
+        if (commentLog.has(canvasId) || !store.getCanvas(canvasId)) return
+        commentLog.set(canvasId, list)
+        commentsUsed.set(canvasId, Date.now())
+      })
+      .finally(() => commentsReading.delete(canvasId))
+    commentsReading.set(canvasId, reading)
+  }
+  return reading
+}
+
+/** A canvas's comments, newest first, read first when they are not in memory. */
+async function canvasComments(canvasId: string): Promise<ElementComment[]> {
+  await loadComments(canvasId)
+  return loadedComments(canvasId)
+}
+
+/** A comment by its id alone, its canvas's comments read first when they are not in memory. */
+async function locateComment(commentId: string): Promise<ElementComment | undefined> {
+  const loaded = loadedComment(commentId)
+  if (loaded) {
+    commentsUsed.set(loaded.canvasId, Date.now())
+    return loaded
+  }
+  const canvasId = await persist.readCommentCanvas(commentId)
+  if (!canvasId) return undefined
+  await loadComments(canvasId)
+  return loadedComment(commentId)
+}
+
+/** The canvas's comments in memory when one of them asks an agent for work nobody has taken:
+ *  what a resident sweep looks for, without reading every canvas's comments it is asked about. */
+export async function loadAgentComments(canvasId: string): Promise<void> {
+  if (commentLog.has(canvasId) || (await persist.hasOpenAgentComments(canvasId))) await loadComments(canvasId)
+}
+
+/** Drop the comments of canvases nobody has asked for them for `idleMs`, once the canvas itself
+ *  is idle (no page in memory, nothing reading, holding or using it) and none of its comment
+ *  writes is on its way or given up (memory would be the only copy). Returns how many canvases'
+ *  comments were dropped. */
+export function evictIdleComments(idleMs: number, now = Date.now()): number {
+  let dropped = 0
+  for (const [canvasId, usedAt] of commentsUsed) {
+    if (now - usedAt < idleMs || store.isBusy(canvasId) || persist.commentWritePending(canvasId)) continue
+    commentLog.delete(canvasId)
+    commentsUsed.delete(canvasId)
+    dropped++
+  }
+  return dropped
+}
+
+/** For tests: a canvas's comments in memory, as reading them would leave them. */
+export function setComments(canvasId: string, list: ElementComment[]) {
+  commentLog.set(canvasId, list)
+  commentsUsed.set(canvasId, Date.now())
+}
+
+/** Canvases with their comments in memory, for `/healthz/store`. */
+export function commentsInMemory(): number {
+  return commentLog.size
+}
+
+export { canvasComments as comments, locateComment as comment }
+
+/** The canvas's comments in memory, newest first: for code here that runs after `loadComments`. */
+function loadedComments(canvasId: string): ElementComment[] {
   return commentLog.get(canvasId) ?? []
 }
 
-/** Look a comment up by id (it carries its canvasId) for access checks. */
-export function findComment(commentId: string): ElementComment | undefined {
+/** A comment by id among the canvases whose comments are in memory: for code here that runs
+ *  after `locateComment`. */
+function loadedComment(commentId: string): ElementComment | undefined {
   for (const list of commentLog.values()) {
     const c = list.find((x) => x.id === commentId)
     if (c) return c
@@ -1015,6 +1095,7 @@ export async function addElementComment(
 ): Promise<ElementComment | undefined> {
   const frame = store.getFrame(frameId)
   if (!frame || !input.text.trim()) return undefined
+  await loadComments(frame.canvasId)
   const anchor = await frameAnchor(frame, input, from)
   /* a frame deleted while its element was being stamped takes no comment */
   if (!store.getFrame(frameId)) return undefined
@@ -1054,7 +1135,8 @@ export async function backfillElementIds(
 ): Promise<{ stamped: number; lost: number; failed: number }> {
   const byFrame = new Map<string, Array<{ comment: ElementComment; selector: string }>>()
   for (const [commentId, selector] of legacy) {
-    const comment = findComment(commentId)
+    /* its canvas's comments are read for it, and dropped again once the canvas is idle */
+    const comment = await locateComment(commentId)
     if (!comment?.frameId || !store.getFrame(comment.frameId)) continue
     const list = byFrame.get(comment.frameId) ?? []
     list.push({ comment, selector })
@@ -1127,7 +1209,7 @@ export async function backfillElementIds(
    comment in the log and saved its new anchor (spending the selector), so
    the object the backfill holds is stale and writing it would undo the move */
 function reanchored(comment: ElementComment): boolean {
-  return findComment(comment.id) !== comment
+  return loadedComment(comment.id) !== comment
 }
 
 /** The element ids of several positional selectors in one frame (the boot backfill): every
@@ -1178,9 +1260,9 @@ export const moveComment = atomic(async function moveComment(
   input: CommentAnchorInput,
   by: string,
 ): Promise<ElementComment | undefined> {
-  const found = findComment(commentId)
+  const found = await locateComment(commentId)
   if (!found) return undefined
-  const root = found.parentId ? findComment(found.parentId) : found
+  const root = found.parentId ? loadedComment(found.parentId) : found
   if (!root) return undefined
   const canvas = store.getCanvas(root.canvasId)
   if (!canvas) return undefined
@@ -1231,12 +1313,13 @@ export const moveComment = atomic(async function moveComment(
 /** A comment pinned to a point on the canvas (world coordinates on one of
  *  its pages) rather than to an element — a note about the layout, a gap
  *  between frames, or a spot where something should go. */
-export function addCanvasComment(
+export async function addCanvasComment(
   canvasId: string,
   input: { pageId: string; x: number; y: number; text: string; mentions?: ResolvedMentions },
   from: string,
   fromUserId?: string,
-): ElementComment | undefined {
+): Promise<ElementComment | undefined> {
+  await loadComments(canvasId)
   const canvas = store.getCanvas(canvasId)
   if (!canvas || !canvasPages(canvas).some((page) => page.id === input.pageId)) return undefined
   if (!Number.isFinite(input.x) || !Number.isFinite(input.y)) return undefined
@@ -1255,15 +1338,17 @@ export function addCanvasComment(
 /** Reply inside a thread: the reply inherits the root comment's anchor (its
  *  element, or its point on the canvas) so an @mention in it gives the agent
  *  the same anchor the conversation is about. */
-export function replyToComment(
+export async function replyToComment(
   commentId: string,
   text: string,
   from: string,
   fromUserId?: string,
   kind: ActorKind = 'user',
   mentions?: ResolvedMentions,
-): ElementComment | undefined {
-  const open = openThread(commentId)
+): Promise<ElementComment | undefined> {
+  await locateComment(commentId)
+  /* checked and posted with nothing in between: a resolve cannot close the thread meanwhile */
+  const open = openLoadedThread(commentId)
   if (!open) return undefined
   const anchor = replyAnchor(open)
   if (!anchor) return undefined
@@ -1288,10 +1373,15 @@ function replyAnchor({ root, frame }: { root: ElementComment; frame?: Frame }): 
  *  it is an element comment (a canvas comment has none), or undefined when
  *  the thread is resolved or its frame is gone — checked before any metering
  *  so a rejected reply never costs a resident task. */
-export function openThread(commentId: string): { root: ElementComment; frame?: Frame } | undefined {
-  const parent = findComment(commentId)
+export async function openThread(commentId: string): Promise<{ root: ElementComment; frame?: Frame } | undefined> {
+  await locateComment(commentId)
+  return openLoadedThread(commentId)
+}
+
+function openLoadedThread(commentId: string): { root: ElementComment; frame?: Frame } | undefined {
+  const parent = loadedComment(commentId)
   if (!parent) return undefined
-  const root = parent.parentId ? findComment(parent.parentId) : parent
+  const root = parent.parentId ? loadedComment(parent.parentId) : parent
   if (!root || root.resolvedAt) return undefined
   if (isCanvasComment(root)) return { root }
   const frame = root.frameId ? store.getFrame(root.frameId) : undefined
@@ -1315,7 +1405,9 @@ function postComment(
   /* @Doop, @brand, @a11y… — whichever resident agent is mentioned picks it
      up; a person's name (`@Brand Smith`) is not an agent's */
   const mentioned = mentionedRole(mentions?.roleText ?? clean, canvasRoster(canvasId))
-  const list = commentLog.get(canvasId) ?? []
+  const list = commentLog.get(canvasId)
+  /* with the canvas's comments not in memory, this one would stand for all of them */
+  if (!list) throw new Error(`the comments of canvas ${canvasId} are not in memory: loadComments first`)
   /* strictly increasing per canvas: thread order is reconstructed from `at`
      after a restart, so two messages must never share a timestamp */
   const at = Math.max(Date.now(), (list[0]?.at ?? 0) + 1)
@@ -1414,7 +1506,8 @@ export function failComment(commentId: string, reason: string): ElementComment |
   return undefined
 }
 
-export function retryComment(commentId: string, by: string): ElementComment | undefined {
+export async function retryComment(commentId: string, by: string): Promise<ElementComment | undefined> {
+  await locateComment(commentId)
   for (const [canvasId, list] of commentLog) {
     const comment = list.find((c) => c.id === commentId)
     if (!comment || comment.resolvedAt) continue
@@ -1458,10 +1551,12 @@ export function handBackComment(commentId: string, by: string): ElementComment |
   return undefined
 }
 
-export const resolveComment = atomic(function resolveComment(
-  commentId: string,
-  by: string,
-): ElementComment | undefined {
+export async function resolveComment(commentId: string, by: string): Promise<ElementComment | undefined> {
+  await locateComment(commentId)
+  return resolveLoadedComment(commentId, by)
+}
+
+const resolveLoadedComment = atomic(function resolveComment(commentId: string, by: string): ElementComment | undefined {
   for (const [canvasId, list] of commentLog) {
     const c = list.find((x) => x.id === commentId)
     if (!c) continue

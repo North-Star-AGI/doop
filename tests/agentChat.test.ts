@@ -8,6 +8,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: (_canvasId: string, task: AgentTask) => saved.tasks.push({ ...task }),
   saveFeedback: (fb: TaskFeedback) => saved.feedback.push({ ...fb }),
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -39,7 +41,6 @@ beforeEach(() => {
   actions.hydrateLogs({
     tasks: new Map(),
     feedback: new Map(),
-    comments: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })

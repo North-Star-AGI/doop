@@ -21,6 +21,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -232,7 +234,6 @@ async function runCard(model: unknown): Promise<AgentTask> {
   actions.hydrateLogs({
     tasks: new Map([[canvasId, [card]]]),
     feedback: new Map(),
-    comments: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })
