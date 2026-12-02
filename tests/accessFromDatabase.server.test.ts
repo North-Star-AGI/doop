@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, it } from 'vitest'
+import WebSocket from 'ws'
 import { Client, startServer, type Server } from './harness.ts'
 
 /*
@@ -78,6 +79,33 @@ it('lets in a workspace member added in the database, with no restart', async ()
 
   expect((await joiner.get(`/api/canvases/${inWorkspace}`)).status).toBe(200)
   expect(await joiner.joinWs(inWorkspace)).toEqual({ kind: 'init' })
+})
+
+/** Join a canvas's room and stay: resolves on its first full state, with how the socket ends. */
+function stayIn(client: Client, canvas: string): Promise<{ closed: Promise<number> }> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://localhost:${server.port}/ws`, { headers: { Cookie: client.header() } })
+    const closed = new Promise<number>((done) => ws.on('close', (code) => done(code)))
+    ws.on('open', () =>
+      ws.send(JSON.stringify({ type: 'join', canvasId: canvas, clientId: 'stay', name: 's', kind: 'user' })),
+    )
+    ws.on('message', (data) => {
+      if (JSON.parse(String(data)).type === 'init') resolve({ closed })
+    })
+    ws.on('error', reject)
+  })
+}
+
+it('closes an open room on the access re-check once the database takes access away', async () => {
+  const visitor = await new Client(server).signUp('watcher@test.dev', 'Watcher')
+  expect((await owner.patch(`/api/canvases/${canvasId}`, { linkAccess: 'view' })).status).toBe(200)
+  const { closed } = await stayIn(visitor, canvasId)
+
+  await server.sql(`update canvases set link_access = null where id = '${canvasId}'`)
+  /* what the server does every 30 s, now */
+  expect((await fetch(`${server.base}/test/recheck-access`, { method: 'POST' })).status).toBe(200)
+
+  expect(await closed).toBe(4403)
 })
 
 it('closes a link opened in the database when its workspace stops sharing, for good', async () => {

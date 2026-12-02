@@ -104,7 +104,7 @@ interface Cached {
 const people = new Map<string, Cached>()
 
 /** Forget every cached person's access: something they rest on changed. */
-function forgetPeopleAccess(): void {
+export function forgetPeopleAccess(): void {
   generation++
   people.clear()
 }

@@ -92,7 +92,7 @@ import {
   ownsCanvas,
   roomMessageNeeds,
 } from './access.ts'
-import { AccessNotSaved } from './accessReads.ts'
+import { AccessNotSaved, forgetPeopleAccess } from './accessReads.ts'
 import { isCanvasRole, isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import { auth, initAuth, syncAdmins, getUserName, loginProvidersConfig } from './auth.ts'
 import { getInstanceSettings, hydrateInstanceSettings, loginPolicy } from './instanceSettings.ts'
@@ -513,11 +513,30 @@ store.onAccessChanged((canvasId, teamChanged) => {
   void refreshRoomRoles(canvasId).then(() => teamChanged && actions.announceTeam(canvasId))
 })
 
+/* A change made in the database itself has nobody to announce it: every 30 s every open room is
+   decided again from one read of their canvases and one of their people. A connection hears only
+   a role that changed. */
+const ACCESS_RECHECK_MS = 30_000
+
+async function recheckOpenAccess() {
+  /* what this finds is what every request reads from now on: the people's cached access goes too,
+     so a reconnect or a ticket asked for after a socket is closed reads the database */
+  forgetPeopleAccess()
+  const seq = ++rechecks
+  for (const conn of conns.values()) conn.recheck = seq
+  await recheckConnections([...new Set([...conns.values()].map((conn) => conn.canvasId))], seq, { quiet: true })
+}
+
+setInterval(
+  () => void recheckOpenAccess().catch((error: unknown) => console.error('[access] re-check failed', error)),
+  ACCESS_RECHECK_MS,
+).unref()
+
 /* each re-check numbered as it starts: one that finishes after a newer one began for the same
    connection read an older state, and leaves the connection to the newer one */
 let rechecks = 0
 
-async function recheckConnections(canvasIds: readonly string[], seq: number) {
+async function recheckConnections(canvasIds: readonly string[], seq: number, { quiet = false } = {}) {
   /* the change's own writes are queued by the time this reads */
   await new Promise((resolve) => setImmediate(resolve))
   const ids = new Set(canvasIds)
@@ -537,9 +556,11 @@ async function recheckConnections(canvasIds: readonly string[], seq: number) {
       conn.ws.close(4403, 'no access')
       return
     }
+    const unchanged = conn.role === role && conn.approver === (approver && !conn.silent)
     conn.role = role
     conn.approver = approver && !conn.silent
     release(conn.ws)
+    if (quiet && unchanged) return
     send(conn.ws, { type: 'role', role, approver: conn.approver })
     /* the room now drops this visitor's editing messages, including the one
        that would clear their badge, so clear it for them */
@@ -909,6 +930,11 @@ app.get('/healthz/renderer', async (_req, res) => {
 if (env.DOOP_TEST_HOOKS) {
   app.post('/test/settle-writes', async (_req, res) => {
     await persist.settleWrites((id) => store.getFrame(id))
+    res.json({ ok: true })
+  })
+  /* the 30 s access re-check, now, so a test need not wait for it */
+  app.post('/test/recheck-access', async (_req, res) => {
+    await recheckOpenAccess()
     res.json({ ok: true })
   })
   /* the mail sent to one address, oldest first, so a test can open the links in it. Never in
