@@ -34,6 +34,8 @@ function setPublished(canvasId: string, next: LibraryComponent[]) {
   const before = published.get(canvasId)
   if (next.length) published.set(canvasId, next)
   else published.delete(canvasId)
+  /* a canvas of its workspace reaches into its libraries (`contentReachOf`) */
+  store.reachChanged()
   recordUndo(() => {
     if (published.get(canvasId) !== (next.length ? next : undefined)) return
     if (before) published.set(canvasId, before)
@@ -57,6 +59,22 @@ export function publishedOn(canvasId: string): LibraryComponent[] {
 
 export function isLibrary(canvasId: string): boolean {
   return publishedOn(canvasId).length > 0
+}
+
+/** The other canvases reading this canvas's components and tokens reaches into
+ *  (`store.loadContent` has them in memory with it): the canvases its linked components came
+ *  from, and its workspace's libraries. Not the canvases that use it when it is a library: the
+ *  few answers that read those load them where they are asked (`workspaceCanvases`). */
+export function contentReachOf(canvas: Canvas): Set<string> {
+  const reach = new Set<string>()
+  for (const def of canvas.components ?? []) if (def.source) reach.add(def.source.canvasId)
+  if (canvas.workspaceId) {
+    for (const [canvasId, components] of published) {
+      if (components.length && store.canvasIfLoaded(canvasId)?.workspaceId === canvas.workspaceId) reach.add(canvasId)
+    }
+  }
+  reach.delete(canvas.id)
+  return reach
 }
 
 /** Every canvas of a workspace, listed from Postgres: the canvases asked whether they use one

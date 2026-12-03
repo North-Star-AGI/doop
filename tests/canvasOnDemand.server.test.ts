@@ -1,0 +1,52 @@
+import { afterAll, beforeAll, expect, it } from 'vitest'
+import type { Canvas, Frame } from '../shared/types.ts'
+import { Client, startServer, type Server } from './harness.ts'
+
+/* CANVASES_ON_DEMAND: a canvas nothing uses leaves the server's memory, and the next route that
+   names it reads it again from the database (store.open in the REST load middleware). A short
+   CANVAS_IDLE_MS, so the sweep runs every second. */
+
+let server: Server
+let owner: Client
+let canvas: Canvas
+let frame: Frame
+/** canvases boot read (the template's welcome canvas): never opened, so never dropped */
+let atBoot: number
+
+beforeAll(async () => {
+  server = await startServer({ CANVAS_IDLE_MS: '1000', CANVASES_ON_DEMAND: 'true' })
+  atBoot = await inMemory()
+  owner = await new Client(server).signUp('ondemand@test.dev', 'On Demand')
+  canvas = await (await owner.post('/api/canvases', { name: 'On demand' })).json()
+  frame = await (
+    await owner.post(`/api/canvases/${canvas.id}/frames`, { name: 'Card', html: '<p>kept card</p>' })
+  ).json()
+}, 120_000)
+
+afterAll(() => server?.stop())
+
+/** canvases in the server's memory, as /healthz/store reports them */
+async function inMemory(): Promise<number> {
+  return ((await (await fetch(`${server.base}/healthz/store`)).json()) as { canvases: number }).canvases
+}
+
+it('drops an idle canvas, and a route naming it reads it again', async () => {
+  await expect.poll(inMemory, { timeout: 15_000, interval: 250 }).toBe(atBoot)
+
+  /* the canvas route opens it: its metadata, then its frames' html */
+  const read = await owner.get(`/api/canvases/${canvas.id}`)
+  expect(read.status).toBe(200)
+  const loaded: Canvas = await read.json()
+  expect(loaded.name).toBe('On demand')
+  expect(loaded.frames.find((f) => f.id === frame.id)?.html).toBe('<p>kept card</p>')
+  expect(await inMemory()).toBe(atBoot + 1)
+  await expect.poll(inMemory, { timeout: 15_000, interval: 250 }).toBe(atBoot)
+
+  /* a frame route, its canvas not in memory: found by the frame's row, then written */
+  expect((await owner.patch(`/api/frames/${frame.id}`, { html: '<p>edited card</p>' })).status).toBe(200)
+  const again: Canvas = await (await owner.get(`/api/canvases/${canvas.id}`)).json()
+  expect(again.frames.find((f) => f.id === frame.id)?.html).toBe('<p>edited card</p>')
+
+  /* a canvas that does not exist is still not found */
+  expect((await owner.get('/api/canvases/no-such-canvas')).status).toBe(404)
+}, 60_000)

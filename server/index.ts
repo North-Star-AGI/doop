@@ -25,6 +25,7 @@ import {
   originOf,
   snapshotAsDef,
   workspaceCanvases,
+  contentReachOf,
 } from './componentLibrary.ts'
 import { z } from 'zod'
 import { previewDocument } from './componentPreview.ts'
@@ -58,7 +59,7 @@ import { eq, inArray, sql } from 'drizzle-orm'
 import { toNodeHandler, fromNodeHeaders } from 'better-auth/node'
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from '@better-auth/oauth-provider'
 import { WebSocketServer, WebSocket } from 'ws'
-import { GuideLimitError, PageLimitError, store, type HoldScope } from './store.ts'
+import { GuideLimitError, NO_PAGES, PageLimitError, store, type HoldScope } from './store.ts'
 import { parseGuide } from '../shared/guides.ts'
 import { getImage } from './previews.ts'
 import { LayerNotFoundError, layerRefFromQuery, layerSelector } from './layerExport.ts'
@@ -243,6 +244,11 @@ if (data.canvases.length === 0 && (await persist.importLegacyJson())) {
   data = await persist.hydrate()
 }
 store.init(data.canvases)
+/* a canvas leaves memory once idle and is read again when opened (store.open); off, every canvas stays */
+if (env.CANVASES_ON_DEMAND) store.loadOnDemand()
+/* reading a canvas's components reaches into its libraries and the canvases its linked
+   components come from: read into memory with it */
+store.setContentReach(contentReachOf)
 await workspaces.hydrateWorkspaces() // before the first request: canvasRole reads membership
 await folders.hydrateFolders() // and folders and groups
 await hydrateInstanceSettings() // the sign-in policy, read on every signup
@@ -1489,21 +1495,41 @@ function withComposedFrames(body: unknown, depth = 0): unknown {
    ones below that read no frame HTML or name the frames they work on, so
    opening and editing one page of a large canvas never reads the others.
    Behind the session gate, so only a signed-in request can bring a canvas
-   into memory. */
-/** What a route reads: loaded before it runs, and held (`scope`) until its response is done. */
-type LoadTarget = { canvasId: string; load: () => Promise<unknown>; scope?: HoldScope }
+   into memory. Every load opens the canvas first (store.open), reading it from
+   the database when it is not in memory (CANVASES_ON_DEMAND). */
+/** What a route reads: loaded before it runs, and held (`scope`, worked out once it is
+ *  loaded) until its response is done. A route that reads no frame HTML holds the canvas and
+ *  none of its pages (`NO_PAGES`), so it stays in memory however long the route waits. */
+type LoadTarget = { canvasId: string; load: () => Promise<unknown>; scope: () => HoldScope }
 
-const wholeCanvas = (canvasId: string): LoadTarget => ({ canvasId, load: () => store.load(canvasId), scope: 'all' })
+const wholeCanvas = (canvasId: string): LoadTarget => ({
+  canvasId,
+  load: () => store.load(canvasId),
+  scope: () => 'all',
+})
 
 const framesOfCanvas = (canvasId: string, frameIds: readonly string[]): LoadTarget => ({
   canvasId,
   load: () => store.loadForFrames(canvasId, frameIds),
-  scope: store.framesScope(canvasId, frameIds),
+  scope: () => store.framesScope(canvasId, frameIds),
 })
 
-/** No frame HTML, but what is kept with an open canvas (its agent tasks): every route may read
- *  that (store.loadContent). Nothing is held: no page is read for it. */
-const contentOf = (canvasId: string): LoadTarget => ({ canvasId, load: () => store.loadContent(canvasId) })
+/** No frame HTML, but the canvas opened, with what is kept with an open canvas (its agent
+ *  tasks): every route may read that (store.open). */
+const contentOf = (canvasId: string): LoadTarget => ({
+  canvasId,
+  load: () => store.open(canvasId),
+  scope: () => NO_PAGES,
+})
+
+/** Keep what a route works on in memory until its response is done (store.hold). A client that
+ *  went away while the canvas loaded has had its 'close' already, which a listener added now
+ *  would never hear: released at once then. */
+function holdForResponse(res: express.Response, canvasId: string, scope: HoldScope) {
+  const release = store.hold(canvasId, scope)
+  if (res.closed) release()
+  else res.once('close', release)
+}
 
 function loadFirst(
   target: (req: express.Request) => LoadTarget | undefined | Promise<LoadTarget | undefined>,
@@ -1512,7 +1538,7 @@ function loadFirst(
     const load = (found: LoadTarget | undefined) => {
       if (!found) return next()
       found.load().then(() => {
-        if (found.scope) res.once('close', store.hold(found.canvasId, found.scope))
+        holdForResponse(res, found.canvasId, found.scope())
         next()
       }, next)
     }
@@ -1533,9 +1559,9 @@ const HTML_FREE_CANVAS_ROUTES: readonly [method: string, path: RegExp][] = [
 
 /** What a canvas route reads: nothing, the frames it names, the page it draws
  *  on, or (any other route) the whole canvas. */
-function canvasRouteTarget(req: express.Request): LoadTarget | undefined {
+async function canvasRouteTarget(req: express.Request): Promise<LoadTarget | undefined> {
   const canvasId = String(req.params.id)
-  const canvas = store.getCanvas(canvasId)
+  const canvas = await store.open(canvasId)
   if (!canvas) return undefined
   if (HTML_FREE_CANVAS_ROUTES.some(([method, path]) => req.method === method && path.test(req.path)))
     return contentOf(canvasId)
@@ -1550,7 +1576,7 @@ function canvasRouteTarget(req: express.Request): LoadTarget | undefined {
   if (req.method === 'POST' && req.path === '/frames') {
     const named = (body as { pageId?: unknown } | undefined)?.pageId
     const pageId = typeof named === 'string' ? named : canvasPages(canvas)[0]!.id
-    return { canvasId, load: () => store.loadForPage(canvasId, pageId), scope: store.pageScope(canvasId, pageId) }
+    return { canvasId, load: () => store.loadForPage(canvasId, pageId), scope: () => store.pageScope(canvasId, pageId) }
   }
   if (req.method === 'PUT' && req.path === '/stack') {
     const writes = (body as { frames?: unknown } | undefined)?.frames
@@ -1565,9 +1591,9 @@ function canvasRouteTarget(req: express.Request): LoadTarget | undefined {
 /** What a frame route reads: the frame's page and the component mains, except
  *  a deletion (a deleted main's component looks for it in every frame) and the
  *  instance routes (they work across the canvas), which load it whole. */
-function frameRouteTarget(req: express.Request): LoadTarget | undefined {
+async function frameRouteTarget(req: express.Request): Promise<LoadTarget | undefined> {
   const frameId = String(req.params.id)
-  const canvasId = store.getFrame(frameId)?.canvasId
+  const canvasId = (await store.openFrame(frameId))?.canvasId
   if (!canvasId) return undefined
   if ((req.method === 'DELETE' && req.path === '/') || req.path.startsWith('/instances')) return wholeCanvas(canvasId)
   return framesOfCanvas(canvasId, [frameId])
@@ -1580,6 +1606,7 @@ async function commentRouteTarget(req: express.Request): Promise<LoadTarget | un
   const comment = await actions.comment(String(req.params.id))
   if (!comment) return undefined
   const canvasId = comment.canvasId
+  if (!(await store.open(canvasId))) return undefined
   const moveTo = (req.body as { frameId?: unknown } | undefined)?.frameId
   const frameIds = [comment.frameId, moveTo].filter(
     (id): id is string => typeof id === 'string' && store.getFrame(id)?.canvasId === canvasId,
@@ -1703,9 +1730,10 @@ function userActor(req: express.Request) {
 }
 
 /** The canvas, once the caller's role on it (read from the database) allows `need`; otherwise
- *  null, with the refusal answered. */
+ *  null, with the refusal answered. Opened, and held until the response is done (a route outside
+ *  the load middleware's paths may await something slow after it). */
 async function requireCanvas(req: express.Request, res: express.Response, canvasId: string, need: CanvasRole) {
-  const c = store.getCanvas(canvasId)
+  const c = await openForResponse(res, canvasId)
   if (!c) {
     res.status(404).json({ error: 'not found' })
     return null
@@ -1715,6 +1743,13 @@ async function requireCanvas(req: express.Request, res: express.Response, canvas
   const current = store.getCanvas(canvasId)
   if (!current) res.status(404).json({ error: 'not found' })
   return current ?? null
+}
+
+/** The canvas opened (store.open) and kept in memory until the response is done. */
+async function openForResponse(res: express.Response, canvasId: string): Promise<Canvas | undefined> {
+  const canvas = await store.open(canvasId)
+  if (canvas) holdForResponse(res, canvasId, NO_PAGES)
+  return canvas
 }
 
 async function checkRole(req: express.Request, res: express.Response, canvas: Canvas, need: CanvasRole) {
@@ -1753,8 +1788,8 @@ async function requireFrame(
   need: CanvasRole,
   expectedUpdatedAt?: unknown,
 ) {
-  const found = store.getFrame(frameId)
-  const c = found && store.getCanvas(found.canvasId)
+  const found = await store.openFrame(frameId)
+  const c = found && (await openForResponse(res, found.canvasId))
   if (!found) {
     res.status(404).json({ error: 'frame not found' })
     return null
@@ -4699,6 +4734,8 @@ server.listen({ port: PORT, host: HOST }, () => {
     const pages = new Set(people.flatMap((conn) => [...conn.shown]))
     return pages.size > 0 && pages
   })
+  /* a canvas with anyone in its room stays in memory, whatever page they look at */
+  store.setRoomOpen((canvasId) => room(canvasId).length > 0)
   /* a browser keeps the pages it read; one the server let go is no longer kept
      current there, so the browser reads it again before it shows it */
   store.onPageDropped((canvasId, pageId) => {

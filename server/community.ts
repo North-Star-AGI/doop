@@ -78,7 +78,7 @@ async function toItem(listing: PublishedRow): Promise<CommunityItem> {
  *  is small enough to ship at once. */
 communityRouter.get('/', async (_req, res) => {
   const listed = (await readPublishedCanvases()).flatMap((row) => {
-    const held = store.getCanvas(row.id)
+    const held = store.canvasIfLoaded(row.id)
     const listing = held ? heldListing(held) : row
     return listing?.frames.length && linkSharingAllowed(listing.workspaceId) ? [listing] : []
   })

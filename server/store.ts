@@ -61,6 +61,26 @@ export class GuideLimitError extends Error {
   }
 }
 
+/** A canvas was looked up (`getCanvas`) that is not in memory: its entry point did not
+ *  `await store.open` it first (CANVASES_ON_DEMAND). Thrown rather than answering "no such
+ *  canvas", as an unloaded frame's html throws `FrameHtmlNotLoadedError`. */
+export class CanvasNotLoadedError extends Error {
+  readonly canvasId: string
+
+  constructor(canvasId: string) {
+    super(`canvas ${canvasId} was looked up before it was loaded: await store.open at the entry point`)
+    this.canvasId = canvasId
+
+    this.name = 'CanvasNotLoadedError'
+  }
+}
+
+/** A hold that keeps a canvas in memory and pins none of its pages: a request that reads no frame HTML. */
+export const NO_PAGES: HoldScope = { pages: [], frames: [] }
+
+/** canvases remembered as having no row (`absent`), at most */
+const MAX_ABSENT = 1_000
+
 type PageCopy = {
   source: CanvasPageInfo
   page: CanvasPageInfo
@@ -88,6 +108,9 @@ function restoreFrame(frame: Frame, state: ReturnType<typeof frameState>) {
 }
 
 const DONE = Promise.resolve()
+/** canvases another one reads from, read into memory at once at most (`loadOthers`) */
+const CONTENT_READS_AT_ONCE = 4
+const NOTHING_MISSED: Promise<ReadonlySet<string>> = Promise.resolve(new Set<string>())
 
 /** A definition's history with the revisions read for it: the newest `MAX_COMPONENT_HISTORY`,
  *  oldest first. A row at or after the definition's own revision is from one made earlier
@@ -129,6 +152,13 @@ interface KeptPerCanvas {
  * used for a while, never one that is held, in use or waiting on a write.
  * Components' earlier revisions are left out at boot too, and read per canvas
  * when something needs them (`loadRevisions`).
+ *
+ * With CANVASES_ON_DEMAND a whole canvas leaves memory too, once nothing has used
+ * it for `CANVAS_IDLE_MS` (`evictIdle`), and the next `open` of it reads it again from
+ * the database. Entry points open the canvas they work on (`open`, `openFrame`, or any
+ * load, which opens first); a `getCanvas` of one that is not in memory then throws
+ * `CanvasNotLoadedError` instead of answering "no such canvas". Off, boot has read every
+ * canvas and nothing leaves.
  */
 /** Set a definition's `renderRev` as it is saved: where it stood when this state renders
  *  what the one it replaces did, else this revision. Decided here, the one place every
@@ -142,6 +172,17 @@ function markRenderRev(def: ComponentDef, replaced: ComponentDef | undefined) {
 
 class Store {
   canvases = new Map<string, Canvas>()
+  /** CANVASES_ON_DEMAND (`loadOnDemand`) */
+  private onDemand = false
+  /** on demand: canvases opened or made -> when last opened; what the idle drop looks at */
+  private canvasUsed = new Map<string, number>()
+  /** reads of canvases not in memory, so a second open waits for the first */
+  private opening = new Map<string, Promise<Canvas | undefined>>()
+  /** on demand: canvases known to have no row (deleted here, or an open found none) -> when,
+   *  so a lookup of one answers "none" rather than throwing; forgotten once idle */
+  private absent = new Map<string, number>()
+  /** is anyone connected to the canvas's room, whatever page they look at (wired by index.ts) */
+  private roomOpen: (canvasId: string) => boolean = () => false
   private frameIndex = new Map<string, string>() // frameId -> canvasId
   /** the page copy in flight per canvas, so the next one waits for it */
   private pageCopies = new Map<string, Promise<unknown>>()
@@ -153,6 +194,14 @@ class Store {
   private loads = new Map<string, number>()
   /** what agent runs, jobs and requests are working on, per canvas */
   private holds = new Map<string, HoldScope[]>()
+  /** the other canvases reading this one's components reaches into (wired by index.ts: its
+   *  libraries and the canvases its linked components come from) */
+  private contentReach: (canvas: Canvas) => Iterable<string> = () => []
+  /** reads into memory what `contentReach` looks at that may have left it (the canvas's
+   *  workspace libraries), before it is asked; wired with it. Answers the ones it could not read */
+  private openReach: (canvas: Canvas) => Promise<ReadonlySet<string>> = () => NOTHING_MISSED
+  /** canvases whose reach is in memory with them: nothing to work out for these (`loadContent`) */
+  private reachLoaded = new Set<string>()
   /** canvases whose components' earlier revisions are in memory (`loadRevisions`) -> when
    *  something last asked for them; and the reads in flight */
   private revisionsUsed = new Map<string, number>()
@@ -249,27 +298,105 @@ class Store {
   }
 
   init(canvases: Canvas[]) {
-    for (const c of canvases) {
-      c.pages = canvasPages(c)
-      this.canvases.set(c.id, c)
-      for (const f of c.frames) {
-        /* A frame whose page is gone (the server died between a frame move
-           and the page's deletion: moves persist on a debounce, pages at
-           once) rejoins the first page instead of vanishing from every page. */
-        if (!f.pageId || !c.pages.some((page) => page.id === f.pageId)) {
-          f.pageId = c.pages[0]!.id
-          if (htmlLoaded(f)) persist.saveFrame(f, true)
-          else persist.saveFramePage(f.id, f.pageId)
-        }
-        this.frameIndex.set(f.id, c.id)
+    for (const c of canvases) this.adopt(c)
+  }
+
+  /** Take a canvas read from the database into memory. */
+  private adopt(c: Canvas) {
+    c.pages = canvasPages(c)
+    this.canvases.set(c.id, c)
+    for (const f of c.frames) {
+      /* A frame whose page is gone (the server died between a frame move
+         and the page's deletion: moves persist on a debounce, pages at
+         once) rejoins the first page instead of vanishing from every page. */
+      if (!f.pageId || !c.pages.some((page) => page.id === f.pageId)) {
+        f.pageId = c.pages[0]!.id
+        if (htmlLoaded(f)) persist.saveFrame(f, true)
+        else persist.saveFramePage(f.id, f.pageId)
       }
-      if (c.frames.length && c.frames.every(htmlLoaded))
-        this.touchPages(
-          c.id,
-          c.pages.map((page) => page.id),
-        )
-      else this.pagesUsed.delete(c.id)
+      this.frameIndex.set(f.id, c.id)
     }
+    if (c.frames.length && c.frames.every(htmlLoaded))
+      this.touchPages(
+        c.id,
+        c.pages.map((page) => page.id),
+      )
+    else this.pagesUsed.delete(c.id)
+  }
+
+  /** CANVASES_ON_DEMAND: canvases leave memory once idle, and a lookup of one not in memory throws. */
+  loadOnDemand() {
+    this.onDemand = true
+  }
+
+  setRoomOpen(check: (canvasId: string) => boolean) {
+    this.roomOpen = check
+  }
+
+  /**
+   * The canvas, with its metadata, components and tokens in memory: what every entry point (a
+   * route, a room message, a tool, a job) awaits before it works on a canvas, and the one way to
+   * have a canvas that may not be in memory. Read from the database the first time (shared by
+   * concurrent calls) and kept until it is idle (`evictIdle`): an open counts as using it, so an
+   * entry point that awaits something slow afterwards holds it (`hold`) for its length. Frame
+   * HTML is not read: `loadPages` and the other loads, which open first, read it per page.
+   * Undefined for a canvas that does not exist.
+   */
+  async open(canvasId: string): Promise<Canvas | undefined> {
+    if (!this.canvases.has(canvasId) && !(await this.readIn(canvasId))) return undefined
+    await this.loadContent(canvasId)
+    return this.canvases.get(canvasId)
+  }
+
+  /** The frame, its canvas opened (`open`): for an entry point that names a frame alone.
+   *  Undefined when there is no such frame. */
+  async openFrame(frameId: string): Promise<Frame | undefined> {
+    const canvasId = this.frameIndex.get(frameId) ?? (this.onDemand ? await persist.frameCanvasId(frameId) : undefined)
+    if (!canvasId || !(await this.open(canvasId))) return undefined
+    return this.getFrame(frameId)
+  }
+
+  /** On demand: read a canvas that is not in memory, once however many ask. Off, every canvas
+   *  is in memory from boot, and one that is not does not exist. */
+  private readIn(canvasId: string): Promise<Canvas | undefined> {
+    if (!this.onDemand) return Promise.resolve(undefined)
+    let reading = this.opening.get(canvasId)
+    if (!reading) {
+      /* asked again: a row may have been made since the last open found none */
+      this.absent.delete(canvasId)
+      reading = persist
+        .readCanvas(canvasId)
+        .then((read) => {
+          /* made meanwhile, or read by an open that started before a drop */
+          const held = this.canvases.get(canvasId)
+          if (held) return held
+          /* none, or deleted while it was read */
+          if (!read || this.absent.has(canvasId)) {
+            this.noteAbsent(canvasId)
+            return undefined
+          }
+          this.adopt(read)
+          this.useCanvas(canvasId)
+          return read
+        })
+        .finally(() => this.opening.delete(canvasId))
+      this.opening.set(canvasId, reading)
+    }
+    return reading
+  }
+
+  /** On demand: the canvas counts as used now, for the idle drop. */
+  private useCanvas(canvasId: string, at = Date.now()) {
+    if (this.onDemand) this.canvasUsed.set(canvasId, at)
+  }
+
+  /** On demand: a canvas with no row, so a lookup of it answers "none". */
+  private noteAbsent(canvasId: string) {
+    if (!this.onDemand) return
+    this.absent.delete(canvasId)
+    this.absent.set(canvasId, Date.now())
+    const oldest = this.absent.keys().next()
+    if (this.absent.size > MAX_ABSENT && !oldest.done) this.absent.delete(oldest.value)
   }
 
   /** The canvas with every frame's HTML in memory (`loadPages` of every
@@ -288,7 +415,7 @@ class Store {
     pageIds: readonly string[] | 'all',
     frameIds: readonly string[] = [],
   ): Promise<Canvas | undefined> {
-    if (!this.canvases.has(canvasId)) return undefined
+    if (!this.canvases.has(canvasId) && !(await this.open(canvasId))) return undefined
     this.loads.set(canvasId, (this.loads.get(canvasId) ?? 0) + 1)
     try {
       let read = false
@@ -321,15 +448,35 @@ class Store {
   }
 
   /** What other modules keep in memory for the canvas while it is open (`keepPerCanvas`), read
-   *  the first time and shared by concurrent calls. Every entry point that can reach a canvas
+   *  the first time and shared by concurrent calls, and on demand the canvases it reaches into
+   *  that left memory (`loadReach`). Every entry point that can reach a canvas
    *  awaits this (or a frame load, which does) before reading the store synchronously. */
   loadContent(canvasId: string): Promise<void> {
+    if (this.onDemand && !this.canvases.has(canvasId))
+      return this.readIn(canvasId).then((read) => (read ? this.loadContent(canvasId) : undefined))
+    this.useCanvas(canvasId)
+    const content = this.loadOwnContent(canvasId)
     let reads: Promise<void>[] | undefined
     for (const kept of this.keptPerCanvas) {
       const read = kept.load(canvasId)
       if (read) (reads ??= []).push(read)
     }
-    return reads ? Promise.all(reads).then(() => undefined) : DONE
+    if (content === DONE && !reads) return DONE
+    /* a canvas whose reach is being read counts as loading, so the idle drop never takes it
+       from under the read */
+    return this.loading(canvasId, reads ? Promise.all([content, ...reads]).then(() => undefined) : content)
+  }
+
+  /** Count `work` as a load of the canvas until it settles. */
+  private async loading<T>(canvasId: string, work: Promise<T>): Promise<T> {
+    this.loads.set(canvasId, (this.loads.get(canvasId) ?? 0) + 1)
+    try {
+      return await work
+    } finally {
+      const left = (this.loads.get(canvasId) ?? 1) - 1
+      if (left > 0) this.loads.set(canvasId, left)
+      else this.loads.delete(canvasId)
+    }
   }
 
   /** What another module keeps in memory for each open canvas (its agent tasks:
@@ -337,6 +484,100 @@ class Store {
    *  canvas is idle (`evictIdle`): no page in memory, nothing loading, holding or using it. */
   keepPerCanvas(kept: KeptPerCanvas) {
     this.keptPerCanvas.push(kept)
+  }
+
+  private loadOwnContent(canvasId: string): Promise<void> {
+    /* only on demand can what a canvas reaches into have left memory */
+    if (!this.onDemand || this.reachLoaded.has(canvasId)) return DONE
+    const canvas = this.canvases.get(canvasId)
+    return canvas ? this.loadReach(canvas) : DONE
+  }
+
+  /**
+   * The one way to have other canvases' components and tokens in memory before reading
+   * them: what a canvas reaches into when it is opened, and every route and tool that reads
+   * across canvases (an import, the lists of what can be imported, a library asked which
+   * canvases use it). On demand, reads the ones that left memory, a few at a time, and answers
+   * the ones that could not be read. `tolerant`: such a canvas is logged, left out and
+   * named in the answer, for the caller to leave out; otherwise the first one rejects.
+   * Read them afterwards with `componentsIfLoaded` / `tokensIfLoaded`, which answer nothing
+   * for a canvas left out. A canvas read here stays while a canvas in use reaches into it
+   * (`evictIdle`).
+   */
+  async loadOthers(canvasIds: Iterable<string>, { tolerant }: { tolerant: boolean }): Promise<Set<string>> {
+    const unavailable = new Set<string>()
+    if (!this.onDemand) return unavailable
+    const ids = [...new Set(canvasIds)]
+    /* asked for counts as used, so one already in memory stays while its reader works */
+    for (const id of ids) if (this.canvases.has(id)) this.useCanvas(id)
+    /* one with no row is left out */
+    const away = ids.filter((id) => !this.canvases.has(id))
+    let next = 0
+    const reader = async () => {
+      while (next < away.length) {
+        const id = away[next++]!
+        try {
+          await this.readIn(id)
+        } catch (error) {
+          if (!tolerant) throw error
+          console.error('[store] a canvas another one reads from could not be read; left out', id, error)
+          unavailable.add(id)
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(CONTENT_READS_AT_ONCE, away.length) }, reader))
+    return unavailable
+  }
+
+  /** Another canvas's components, for a reader working on a different canvas: undefined
+   *  when that canvas is gone or not in memory (`loadOthers` left it out, or was not asked),
+   *  so the reader leaves it out rather than failing its own canvas. */
+  componentsIfLoaded(canvasId: string): ComponentDef[] | undefined {
+    const canvas = this.canvases.get(canvasId)
+    return canvas ? (canvas.components ?? []) : undefined
+  }
+
+  /** Another canvas's tokens, on the same terms as `componentsIfLoaded`. */
+  tokensIfLoaded(canvasId: string): DesignToken[] | undefined {
+    const canvas = this.canvases.get(canvasId)
+    return canvas ? (canvas.tokens ?? []) : undefined
+  }
+
+  /** wired by index.ts: the canvases reading this one's components reaches into */
+  setContentReach(
+    reach: (canvas: Canvas) => Iterable<string>,
+    open: (canvas: Canvas) => Promise<ReadonlySet<string>> = () => NOTHING_MISSED,
+  ) {
+    this.contentReach = reach
+    this.openReach = open
+  }
+
+  /** What this canvas reaches into may have changed (it linked a component from another
+   *  canvas), or what any canvas does (a library published or withdrew, a canvas moved
+   *  between workspaces, one left memory): worked out again on its next `loadContent`. */
+  reachChanged(canvasId?: string) {
+    if (canvasId === undefined) this.reachLoaded.clear()
+    else this.reachLoaded.delete(canvasId)
+  }
+
+  /** Read into memory the canvases this one reaches into that left it. */
+  private async loadReach(canvas: Canvas) {
+    /* its workspace's libraries that left memory, read again first. Not read just now: left
+       out, and asked again by the next call */
+    let opened = true
+    await this.openReach(canvas).then(
+      (missed) => {
+        opened = !missed.size
+      },
+      (error: unknown) => {
+        console.error('[store] the libraries a canvas reads from could not be read; left out', canvas.id, error)
+        opened = false
+      },
+    )
+    /* and the canvases its linked components come from */
+    const unavailable = await this.loadOthers(this.contentReach(canvas), { tolerant: true })
+    /* one that was left out is asked again by the next call */
+    if (opened && !unavailable.size && this.canvases.get(canvas.id) === canvas) this.reachLoaded.add(canvas.id)
   }
 
   /**
@@ -419,15 +660,15 @@ class Store {
   /** What a write to these frames may read: their pages, and every component
    *  main on the canvas (a write that carries a main asks whether that main
    *  lives in another frame, and a deleted one's component looks for it). */
-  loadForFrames(canvasId: string, frameIds: readonly string[]): Promise<Canvas | undefined> {
-    const canvas = this.canvases.get(canvasId)
-    if (!canvas) return Promise.resolve(undefined)
+  async loadForFrames(canvasId: string, frameIds: readonly string[]): Promise<Canvas | undefined> {
+    if (!(await this.open(canvasId))) return undefined
     const { pages, frames } = this.framesScope(canvasId, frameIds)
     return this.loadPages(canvasId, pages, frames)
   }
 
   /** What drawing on a page may read: its frames and the component mains. */
-  loadForPage(canvasId: string, pageId: string): Promise<Canvas | undefined> {
+  async loadForPage(canvasId: string, pageId: string): Promise<Canvas | undefined> {
+    if (!(await this.open(canvasId))) return undefined
     const { pages, frames } = this.pageScope(canvasId, pageId)
     return this.loadPages(canvasId, pages, frames)
   }
@@ -580,6 +821,8 @@ class Store {
       if (!left.length) this.holds.delete(canvasId)
       const used = this.pagesUsed.get(canvasId)
       const canvas = this.canvases.get(canvasId)
+      /* on demand: the canvas was in use until now, so its idle wait starts here */
+      if (canvas && this.canvasUsed.has(canvasId)) this.useCanvas(canvasId)
       if (!used || !canvas) return
       this.touchPages(
         canvasId,
@@ -666,7 +909,69 @@ class Store {
     this.evictRevisions(idleMs, now)
     for (const kept of this.keptPerCanvas)
       kept.evict((canvasId, usedAt) => now - usedAt >= idleMs && this.idleCanvas(canvasId))
+    if (this.onDemand) this.dropIdleCanvases(idleMs, now)
     return evicted
+  }
+
+  /** On demand: drop the canvases nothing has opened for `idleMs` that nothing has open now (no
+   *  page in memory, nothing loading, holding or using it, nobody in its room), with every write
+   *  of theirs stored, and that no canvas still in use takes components from. Canvases kept in
+   *  The next `open` reads a dropped one again. */
+  private dropIdleCanvases(idleMs: number, now: number) {
+    for (const [canvasId, at] of this.absent) if (now - at >= idleMs) this.absent.delete(canvasId)
+    const idle: Canvas[] = []
+    for (const [canvasId, usedAt] of this.canvasUsed) {
+      const canvas = this.canvases.get(canvasId)
+      if (!canvas) {
+        this.canvasUsed.delete(canvasId)
+        continue
+      }
+      if (now - usedAt < idleMs || !this.idleCanvas(canvasId) || this.roomOpen(canvasId)) continue
+      if (this.pageCopies.has(canvasId) || this.revisionsReading.has(canvasId)) continue
+      if (persist.canvasWritesPending(canvas)) continue
+      idle.push(canvas)
+    }
+    if (!idle.length) return
+    const reached = this.reachedFromOthers(new Set(idle.map((canvas) => canvas.id)))
+    let dropped = 0
+    for (const canvas of idle) {
+      if (reached.has(canvas.id)) continue
+      this.dropCanvas(canvas)
+      dropped++
+    }
+    if (dropped) console.log(`[store] dropped ${dropped} idle canvas(es) from memory`)
+  }
+
+  /** The canvases that the canvases staying in memory take components from (their libraries,
+   *  the canvases their linked components come from): those stay too. */
+  private reachedFromOthers(dropping: ReadonlySet<string>): Set<string> {
+    const reached = new Set<string>()
+    const staying = new Set([...this.canvasUsed.keys(), ...this.pagesUsed.keys(), ...this.holds.keys()])
+    for (const canvasId of staying) {
+      const canvas = this.canvases.get(canvasId)
+      if (!canvas || dropping.has(canvasId)) continue
+      try {
+        for (const other of this.contentReach(canvas)) reached.add(other)
+      } catch (error) {
+        console.error('[store] could not tell what a canvas takes components from', canvasId, error)
+      }
+    }
+    return reached
+  }
+
+  /** Let a canvas go from memory, and what is kept here for it. */
+  private dropCanvas(canvas: Canvas) {
+    const canvasId = canvas.id
+    this.canvases.delete(canvasId)
+    for (const frame of canvas.frames) if (this.frameIndex.get(frame.id) === canvasId) this.frameIndex.delete(frame.id)
+    this.canvasUsed.delete(canvasId)
+    this.revisionsUsed.delete(canvasId)
+    this.previewWanted.delete(canvasId)
+    /* it may be what another canvas reaches into: worked out again on that one's next open */
+    this.reachChanged()
+    /* its style versions stay (server/styleVersion.ts): renders stamped with them are kept
+       (thumbnails, previews), and counters started again at zero would match a stale one */
+    persist.forgetRevisionsFiled(canvasId)
   }
 
   /** Nothing has the canvas open: no page of it in memory, and nothing loading, holding or
@@ -805,7 +1110,7 @@ class Store {
   /** "Set as thumbnail": the frame the canvas is previewed by from now on, or
    *  null for the default (the first frame). The canvas must hold the frame. */
   setThumbnail(canvasId: string, frameId: string | null): Canvas | undefined {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c) return undefined
     if (frameId !== null && this.frameIndex.get(frameId) !== canvasId) return undefined
     requireBoundary('store.setThumbnail')
@@ -833,11 +1138,13 @@ class Store {
     )
     /* new: every revision it will have is made in memory */
     this.revisionsUsed.set(canvas.id, now)
+    this.useCanvas(canvas.id, now)
     recordUndo(() => {
       if (this.canvases.get(canvas.id) !== canvas) return
       for (const frame of canvas.frames) this.frameIndex.delete(frame.id)
       this.canvases.delete(canvas.id)
       this.pagesUsed.delete(canvas.id)
+      this.canvasUsed.delete(canvas.id)
     })
     this.saveCanvasLater(canvas)
     return canvas
@@ -942,6 +1249,7 @@ class Store {
     )
     /* written whole, revisions and all (persist.saveCanvasCopy) */
     this.revisionsUsed.set(canvas.id, now)
+    this.useCanvas(canvas.id, now)
     for (const frame of frames) this.frameIndex.set(frame.id, canvas.id)
     return canvas
   }
@@ -1037,7 +1345,7 @@ class Store {
     canvasId: string,
     pages: import('../shared/types.ts').CanvasPageInfo[],
   ): { pages: import('../shared/types.ts').CanvasPageInfo[]; dropped: CanvasGuide[] } | undefined {
-    const canvas = this.canvases.get(canvasId)
+    const canvas = this.getCanvas(canvasId)
     if (!canvas) return undefined
     requireBoundary('store.setPages')
     this.remember(canvas, ['pages', 'guides', 'updatedAt'])
@@ -1075,7 +1383,7 @@ class Store {
 
   /** Set (frameId) or clear (null) the frame a page's prototype starts on. */
   setFlowStart(canvasId: string, pageId: string, frameId: string | null) {
-    const canvas = this.canvases.get(canvasId)
+    const canvas = this.getCanvas(canvasId)
     if (!canvas) return undefined
     const pages = canvasPages(canvas)
     if (!pages.some((p) => p.id === pageId)) return undefined
@@ -1093,7 +1401,7 @@ class Store {
 
   /** Set (a `#rrggbb`) or clear (null) a page's own canvas colour. */
   setPageBackground(canvasId: string, pageId: string, background: string | null) {
-    const canvas = this.canvases.get(canvasId)
+    const canvas = this.getCanvas(canvasId)
     if (!canvas) return undefined
     const pages = canvasPages(canvas)
     if (!pages.some((p) => p.id === pageId)) return undefined
@@ -1112,7 +1420,7 @@ class Store {
   /** Add a ruler guide, or move one that exists. Undefined when the canvas
    *  is gone; throws GuideLimitError on a canvas already holding the most. */
   setGuide(canvasId: string, guide: CanvasGuide): CanvasGuide | undefined {
-    const canvas = this.canvases.get(canvasId)
+    const canvas = this.getCanvas(canvasId)
     if (!canvas) return undefined
     const guides = canvas.guides ?? []
     const exists = guides.some((g) => g.id === guide.id)
@@ -1126,7 +1434,7 @@ class Store {
 
   /** Remove a ruler guide; false when there was no such guide. */
   deleteGuide(canvasId: string, guideId: string): boolean {
-    const canvas = this.canvases.get(canvasId)
+    const canvas = this.getCanvas(canvasId)
     if (!canvas?.guides?.some((g) => g.id === guideId)) return false
     requireBoundary('store.deleteGuide')
     this.remember(canvas, ['guides'])
@@ -1135,13 +1443,24 @@ class Store {
     return true
   }
 
-  getCanvas(id: string) {
+  /** The canvas, from memory. Undefined when it does not exist; on demand, a canvas that is not in
+   *  memory throws `CanvasNotLoadedError` unless it is known to have no row: its entry point did not
+   *  `open` it. */
+  getCanvas(id: string): Canvas | undefined {
+    const canvas = this.canvases.get(id)
+    if (canvas || !this.onDemand || this.absent.has(id)) return canvas
+    throw new CanvasNotLoadedError(id)
+  }
+
+  /** The canvas if it is in memory, else undefined, never throwing: for a reader that only
+   *  prefers the in-memory copy to its row (a list read from Postgres). */
+  canvasIfLoaded(id: string): Canvas | undefined {
     return this.canvases.get(id)
   }
 
   /** Remove a canvas and its frames from memory + database. */
   deleteCanvas(id: string): Canvas | undefined {
-    const c = this.canvases.get(id)
+    const c = this.getCanvas(id)
     if (!c) return undefined
     requireBoundary('store.deleteCanvas')
     forgetStyleVersions(id)
@@ -1149,15 +1468,19 @@ class Store {
     for (const f of c.frames) this.frameIndex.delete(f.id)
     this.canvases.delete(id)
     this.pagesUsed.delete(id)
+    /* a lookup of it from now on answers "none" */
+    this.noteAbsent(id)
     recordUndo(() => {
       if (this.canvases.has(id)) return
       this.canvases.set(id, c)
       for (const f of c.frames) this.frameIndex.set(f.id, id)
       if (used) this.pagesUsed.set(id, used)
+      this.absent.delete(id)
     })
     afterCommit(() => {
       if (this.canvases.has(id)) return
       this.revisionsUsed.delete(id)
+      this.canvasUsed.delete(id)
       persist.deleteCanvas(id)
     })
     return c
@@ -1168,7 +1491,7 @@ class Store {
 
   /** Take ownership of a pre-auth (unowned) canvas. No-op if already owned. */
   async claimCanvas(id: string, userId: string): Promise<Canvas | undefined> {
-    const c = this.canvases.get(id)
+    const c = this.getCanvas(id)
     if (!c || c.ownerId) return undefined
     requireBoundary('store.claimCanvas')
     /* one claim wins: the row is given its owner only while it has none */
@@ -1182,7 +1505,7 @@ class Store {
    *  Deliberately does not bump updatedAt — a privacy toggle is not a
    *  design edit. */
   async setLinkAccess(id: string, mode: LinkAccess): Promise<Canvas | undefined> {
-    const c = this.canvases.get(id)
+    const c = this.getCanvas(id)
     if (!c) return undefined
     requireBoundary('store.setLinkAccess')
     if (!(await this.storeAccess(c, { linkAccess: mode }))) return undefined
@@ -1199,7 +1522,7 @@ class Store {
    *  listing away, in the same write. Access checks are the caller's; like the
    *  privacy toggles this is not a design edit, so updatedAt stays put. */
   async setWorkspace(id: string, workspaceId: string | undefined, closeSharing = false): Promise<Canvas | undefined> {
-    const c = this.canvases.get(id)
+    const c = this.getCanvas(id)
     if (!c) return undefined
     requireBoundary('store.setWorkspace')
     /* folders are a workspace's own: a move lands on the top level */
@@ -1214,6 +1537,8 @@ class Store {
     else delete c.workspaceId
     delete c.folderId
     if (closeSharing || written.linkClosed || written.unlisted) this.closeSharing(c)
+    /* its workspace's libraries are no longer the ones it reaches; a library's reach others */
+    this.reachChanged()
     this.accessChanged(c, true)
     return c
   }
@@ -1243,7 +1568,7 @@ class Store {
   /** File a canvas in a folder of its workspace, or (undefined) on its top
    *  level. Access checks are the caller's; not a design edit. */
   async setFolder(id: string, folderId: string | undefined): Promise<Canvas | undefined> {
-    const c = this.canvases.get(id)
+    const c = this.getCanvas(id)
     if (!c?.workspaceId) return undefined
     requireBoundary('store.setFolder')
     if (!(await this.storeAccess(c, { folderId: folderId ?? null }))) return undefined
@@ -1262,6 +1587,7 @@ class Store {
       requireBoundary('store.detachWorkspace')
       delete c.workspaceId
       delete c.folderId
+      this.reachChanged()
       this.accessChanged(c, true)
     }
   }
@@ -1277,7 +1603,7 @@ class Store {
     id: string,
     listing: { description: string; category: CommunityCategory } | null,
   ): Promise<Canvas | undefined> {
-    const c = this.canvases.get(id)
+    const c = this.getCanvas(id)
     if (!c) return undefined
     requireBoundary('store.listCanvas')
     const publishedAt = await accessWrite(
@@ -1306,7 +1632,7 @@ class Store {
 
   /** A gallery copy went out — the trending signal. */
   recordCommunityCopy(id: string) {
-    const c = this.canvases.get(id)
+    const c = this.getCanvas(id)
     if (!c) return
     requireBoundary('store.recordCommunityCopy')
     this.remember(c, ['copyCount'])
@@ -1322,7 +1648,7 @@ class Store {
     addedBy: string,
     role: CanvasRole = 'edit',
   ): Promise<Canvas | undefined> {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c || c.ownerId === userId || c.memberIds?.includes(userId)) return c
     requireBoundary('store.addMember')
     await accessWrite(persist.saveMember(canvasId, userId, addedBy, Date.now(), role))
@@ -1337,7 +1663,7 @@ class Store {
 
   /** Change what an invited member may do; false when they are not invited. */
   async setMemberRole(canvasId: string, userId: string, role: CanvasRole): Promise<boolean> {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c?.memberIds?.includes(userId)) return false
     requireBoundary('store.setMemberRole')
     await accessWrite(persist.saveMemberRole(canvasId, userId, role))
@@ -1351,7 +1677,7 @@ class Store {
   }
 
   async removeMember(canvasId: string, userId: string): Promise<boolean> {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c?.memberIds?.includes(userId)) return false
     requireBoundary('store.removeMember')
     await accessWrite(persist.deleteMember(canvasId, userId))
@@ -1375,7 +1701,7 @@ class Store {
   }
 
   renameCanvas(id: string, name: string) {
-    const c = this.canvases.get(id)
+    const c = this.getCanvas(id)
     if (!c) return undefined
     requireBoundary('store.renameCanvas')
     this.remember(c, ['name', 'updatedAt'])
@@ -1386,13 +1712,13 @@ class Store {
   }
 
   getComponents(canvasId: string): ComponentDef[] {
-    return this.canvases.get(canvasId)?.components ?? []
+    return this.getCanvas(canvasId)?.components ?? []
   }
 
   /** Add or replace by id; the database hears at the commit. Definitions are replaced,
    *  never changed in place, so the one this replaced is what an undo puts back. */
   saveComponent(canvasId: string, def: ComponentDef) {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c) return
     requireBoundary('store.saveComponent')
     const list = (c.components ??= [])
@@ -1401,6 +1727,8 @@ class Store {
     markRenderRev(def, replaced)
     if (at === -1) list.push(def)
     else list[at] = def
+    /* linked to another canvas, which reading this one now reaches into */
+    if (def.source && def.source.canvasId !== replaced?.source?.canvasId) this.reachChanged(canvasId)
     /* its stylesheet is part of every render of a frame using it, and so is its markup: a
        frame stores a reference to it, not the markup (server/styleVersion.ts, frameRest.ts) */
     if (replaced?.css !== def.css || replaced.head.join('\n') !== def.head.join('\n') || !rendersSame(replaced, def))
@@ -1420,7 +1748,7 @@ class Store {
   }
 
   deleteComponent(canvasId: string, id: string): boolean {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     const at = c?.components?.findIndex((def) => def.id === id) ?? -1
     if (!c?.components || at === -1) return false
     requireBoundary('store.deleteComponent')
@@ -1437,7 +1765,7 @@ class Store {
   }
 
   getGuidelines(canvasId: string): GuidelineDoc[] {
-    return this.canvases.get(canvasId)?.guidelines ?? []
+    return this.getCanvas(canvasId)?.guidelines ?? []
   }
 
   /** Upsert a design doc by name. New docs without a position are auto-placed
@@ -1450,7 +1778,7 @@ class Store {
     pos?: { x: number; y: number },
     title?: string,
   ): GuidelineDoc | undefined {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c) return undefined
     requireBoundary('store.setGuideline')
     this.remember(c, ['guidelines', 'updatedAt'], true)
@@ -1490,7 +1818,7 @@ class Store {
     name: string,
     patch: { x?: number; y?: number; title?: string },
   ): GuidelineDoc | undefined {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     const doc = c?.guidelines?.find((d) => d.name === name)
     if (!c || !doc) return undefined
     requireBoundary('store.patchGuideline')
@@ -1504,7 +1832,7 @@ class Store {
   }
 
   deleteGuideline(canvasId: string, name: string): boolean {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     const idx = c?.guidelines?.findIndex((d) => d.name === name) ?? -1
     if (!c || idx === -1) return false
     requireBoundary('store.deleteGuideline')
@@ -1517,7 +1845,7 @@ class Store {
   }
 
   getTokens(canvasId: string): DesignToken[] {
-    return this.canvases.get(canvasId)?.tokens ?? []
+    return this.getCanvas(canvasId)?.tokens ?? []
   }
 
   /** Upsert tokens by name: a new one lands at the end of its canvas's
@@ -1531,7 +1859,7 @@ class Store {
     })[],
     by: string,
   ): DesignToken[] | undefined {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c) return undefined
     requireBoundary('store.setTokens')
     /* renders naming one of these are stale (server/styleVersion.ts) */
@@ -1576,7 +1904,7 @@ class Store {
 
   /** Rename a token in place: its order and description ride along. */
   renameToken(canvasId: string, name: string, newName: string, by: string): DesignToken | undefined {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     const token = c?.tokens?.find((t) => t.name === name)
     if (!c || !token) return undefined
     requireBoundary('store.renameToken')
@@ -1596,12 +1924,12 @@ class Store {
   }
 
   getTokenThemes(canvasId: string): string[] {
-    return this.canvases.get(canvasId)?.tokenThemes ?? []
+    return this.getCanvas(canvasId)?.tokenThemes ?? []
   }
 
   /** Replace the theme list; tokens drop the values of themes that left. */
   setTokenThemes(canvasId: string, themes: string[], by: string): string[] | undefined {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c) return undefined
     requireBoundary('store.setTokenThemes')
     bumpStyle(canvasId, THEMES_DEPENDENCY)
@@ -1624,7 +1952,7 @@ class Store {
 
   /** Rename a theme: the list entry and every token's value under it. */
   renameTokenTheme(canvasId: string, from: string, to: string, by: string): boolean {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c || !c.tokenThemes?.includes(from)) return false
     requireBoundary('store.renameTokenTheme')
     bumpStyle(canvasId, THEMES_DEPENDENCY)
@@ -1645,7 +1973,7 @@ class Store {
   }
 
   deleteToken(canvasId: string, name: string): boolean {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     const idx = c?.tokens?.findIndex((t) => t.name === name) ?? -1
     if (!c || idx === -1) return false
     requireBoundary('store.deleteToken')
@@ -1659,13 +1987,13 @@ class Store {
   }
 
   getReferences(canvasId: string): MemoryReference[] {
-    return this.canvases.get(canvasId)?.references ?? []
+    return this.getCanvas(canvasId)?.references ?? []
   }
 
   /** Pin a frame to Memory: snapshot its document now, decoupled from the frame and from
    *  the canvas's tokens and components, so it is composed here (shared/frameCompose.ts). */
   addReference(canvasId: string, frame: Frame, by: string): MemoryReference | undefined {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c) return undefined
     const ref: MemoryReference = {
       id: nanoid(10),
@@ -1689,13 +2017,13 @@ class Store {
   }
 
   deleteReference(canvasId: string, id: string): MemoryReference | undefined {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     const idx = c?.references?.findIndex((r) => r.id === id) ?? -1
     if (!c || idx === -1) return undefined
     requireBoundary('store.deleteReference')
     this.remember(c, ['references'])
     const [ref] = c.references!.splice(idx, 1)
-    afterCommit(() => persist.deleteReference(id))
+    afterCommit(() => persist.deleteReference(canvasId, id))
     return ref
   }
 
@@ -1725,7 +2053,7 @@ class Store {
     },
     by: string,
   ): Frame | undefined {
-    const c = this.canvases.get(canvasId)
+    const c = this.getCanvas(canvasId)
     if (!c) return undefined
     const pageId = input.pageId ?? canvasPages(c)[0]!.id
     if (!canvasPages(c).some((page) => page.id === pageId)) return undefined
@@ -1892,7 +2220,7 @@ class Store {
     })
     this.touchCanvas(c, Date.now())
     afterCommit(() => {
-      if (!this.frameIndex.has(frameId)) persist.deleteFrame(frameId)
+      if (!this.frameIndex.has(frameId)) persist.deleteFrame(frameId, canvasId)
     })
     this.saveCanvasLater(c)
     return frame

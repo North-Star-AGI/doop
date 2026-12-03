@@ -288,7 +288,7 @@ export async function listedCanvasesFor(userId: string): Promise<{ meta: CanvasM
     if (durableFrom(person, access) === null) return []
     /* its name, last change and frames come from the server's copy: a content save reaches the row
        a moment after it, and Home shows a rename or an edit at once */
-    const held = store.getCanvas(access.id)
+    const held = store.canvasIfLoaded(access.id)
     const meta: CanvasMeta = {
       id: access.id,
       name: held?.name ?? row.name,
