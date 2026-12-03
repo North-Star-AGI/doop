@@ -11,7 +11,7 @@ import { accountDescriber, serverDescriber, type AgentModel } from './agentModel
 import { getAccounts, lechatMenu, runsAgent } from './modelAccounts.ts'
 import { getStoredDefault } from './agentDefaults.ts'
 import { getImageDescriptionMode, saveImageDescriptionMode } from './imageDescriptionPrefs.ts'
-import { store } from './store.ts'
+import { NO_PAGES, store } from './store.ts'
 import { isImageDescriptionMode, type DescriberReason, type DescriberStatus } from '../shared/imageDescriptions.ts'
 import type { ServerMessage } from '../shared/types.ts'
 
@@ -335,6 +335,8 @@ async function describeOne(
     )
     return { outcome: 'skipped', reason }
   }
+  /* the asset's canvas, kept in memory while its image is described */
+  let release: (() => void) | undefined
   try {
     const [row] = await withinSignal(() => db.select().from(t.assets).where(eq(t.assets.id, assetId)), signal)
     if (
@@ -360,8 +362,10 @@ async function describeOne(
     }
     failureCounts.delete(assetId)
     if (attempts >= MAX_DESCRIBE_ATTEMPTS) return { outcome: 'skipped' }
-    const canvas = store.getCanvas(row.canvasId)
+    const canvasId = row.canvasId
+    const canvas = store.canvasIfLoaded(canvasId) ?? (await withinSignal(() => store.open(canvasId), signal))
     if (!canvas) return await leave('no-canvas')
+    release = store.hold(canvas.id, NO_PAGES)
     // assets.ownerId is the authenticated uploader, not the canvas owner.
     const resolved = await withinSignal(() => describerFor(row.ownerId ?? undefined, canvas.ownerId, row), signal)
     if (!resolved.model) return await leave(resolved.status.reason)
@@ -426,6 +430,8 @@ async function describeOne(
       err,
     )
     return { outcome: last ? 'exhausted' : 'failed' }
+  } finally {
+    release?.()
   }
 }
 

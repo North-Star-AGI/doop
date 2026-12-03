@@ -1059,9 +1059,12 @@ app.get('/i/:id.:ext', async (req, res) => {
   const { id, ext } = req.params as { id: string; ext: string }
   if (ext !== 'png' && ext !== 'jpg') return res.status(404).end()
   /* metadata only: a cached image needs no html, and a render reads the
-     one frame's html when it starts (store.renderableFrame) */
-  const frame = store.getFrame(id)
+     one frame's html when it starts (store.renderableFrame). A canvas not in
+     memory is opened (one in memory is not: a cached image is served without
+     its actor's content), and kept in memory until the image is sent */
+  const frame = store.getFrame(id) ?? (await store.openFrame(id))
   if (!frame) return res.status(404).end()
+  holdForResponse(res, frame.canvasId, NO_PAGES)
 
   /* ?element=<data-doop-id> or ?selector=<css>: one layer, cut from the render */
   const layer = layerRefFromQuery(req.query)
@@ -1185,6 +1188,9 @@ app.put<{ token: string; name?: string }>(['/u/:token', '/u/:token/:name'], asyn
     /* on any early rejection, destroy the request stream — otherwise curl
        keeps sending a body nobody reads and the connection deadlocks */
     const font = ticket.kind === 'font'
+    /* the ticket's canvas, kept in memory while the file comes in */
+    if (store.canvasIfLoaded(ticket.canvasId) ?? (await store.open(ticket.canvasId)))
+      holdForResponse(res, ticket.canvasId, NO_PAGES)
     const imageCap = uploadCap({ canvasId: ticket.canvasId, userId: ticket.ownerId })
     const cap = font ? MAX_FONT_BYTES : imageCap.bytes
     const tooBig = font ? `file exceeds the ${cap / 1024 / 1024} MB limit` : imageCap.exceeded
@@ -3388,7 +3394,7 @@ app.post(
     const canRead = async (id: string) => roleAllows(await canvasRole(userId, { id }), 'view')
     /* each canvas's edit right is read as the walk reaches it: access lost meanwhile counts */
     const canEdit = async (id: string) => {
-      const other = store.getCanvas(id)
+      const other = store.canvasIfLoaded(id) ?? (await store.open(id))
       return !!other && (await canEditCanvas(userId, other))
     }
     try {
@@ -4488,8 +4494,9 @@ function clientMessage(ws: WebSocket, raw: WebSocket.RawData): ClientMessage | u
  *  logged when it goes over its budget, where a refusal would throw with nothing to catch it. */
 function joinLabel(msg: Extract<ClientMessage, { type: 'join' }>): string {
   if (msg.pagesOnDemand === true) return 'room join'
-  const frames = store.getCanvas(msg.canvasId)?.frames.length ?? 0
-  return `room join, whole canvas of ${frames} frame(s)`
+  /* never `getCanvas`: it throws for a canvas the join has yet to read back into memory */
+  const canvas = store.canvasIfLoaded(msg.canvasId)
+  return canvas ? `room join, whole canvas of ${canvas.frames.length} frame(s)` : 'room join, whole canvas'
 }
 
 wss.on('connection', (ws, upgradeReq) => {
@@ -4520,9 +4527,12 @@ wss.on('connection', (ws, upgradeReq) => {
         return
       }
       joining.add(ws)
+      /* the canvas stays in memory while the join reads; once joined, its room keeps it (store.setRoomOpen) */
+      let release: (() => void) | undefined
       try {
         const session = await sessionPromise
-        let canvas = store.getCanvas(msg.canvasId)
+        let canvas = await store.open(msg.canvasId)
+        if (canvas) release = store.hold(msg.canvasId, NO_PAGES)
         const onDemand = msg.pagesOnDemand === true
         const composes = msg.composesFrames === true
         if (!session) {
@@ -4662,6 +4672,8 @@ wss.on('connection', (ws, upgradeReq) => {
         /* its access could not be read: it tries again, as after any dropped connection */
         console.error('[room] join failed', error)
         ws.close(1011, 'join failed')
+      } finally {
+        release?.()
       }
       return
     }

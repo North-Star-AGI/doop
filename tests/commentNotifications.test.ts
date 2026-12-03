@@ -124,6 +124,8 @@ beforeEach(async () => {
     return f ? Object.assign(f, patch) : undefined
   })
   vi.spyOn(store, 'getCanvas').mockImplementation((id) => (id === CANVAS.id ? { ...CANVAS, pages: PAGES } : undefined))
+  /* an open answers the canvas as the test holds it (getCanvas, re-spied by some tests) */
+  vi.spyOn(store, 'open').mockImplementation(async (id) => store.getCanvas(id))
   unsubscribe = events.onCanvasEvent(notify.onCanvasEvent)
 })
 

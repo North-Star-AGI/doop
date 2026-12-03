@@ -51,6 +51,26 @@ it('drops an idle canvas, and a route naming it reads it again', async () => {
   expect((await owner.get('/api/canvases/no-such-canvas')).status).toBe(404)
 }, 60_000)
 
+it('joins the room of a dropped canvas, and Home lists it with its frames and preview', async () => {
+  const listed = async () => {
+    const list: { id: string; frameCount: number; previewFrameId?: string }[] = await (
+      await owner.get('/api/canvases')
+    ).json()
+    const found = list.find((c) => c.id === canvas.id)
+    return { frameCount: found?.frameCount, previewFrameId: found?.previewFrameId }
+  }
+  await (await owner.get(`/api/canvases/${canvas.id}`)).json()
+  const held = await listed()
+  expect(held.frameCount).toBe(1)
+  await expect.poll(inMemory, { timeout: 15_000, interval: 250 }).toBe(atBoot)
+
+  /* from the rows: the same frame count and preview as the server's copy gave */
+  expect(await listed()).toEqual(held)
+
+  /* the join opens it, and the room is sent the canvas */
+  expect(await owner.joinWs(canvas.id)).toEqual({ kind: 'init' })
+}, 60_000)
+
 it('reads a dropped library again when a canvas of its workspace opens, and the canvases an import reads', async () => {
   const workspaceId = ((await (await owner.post('/api/workspaces', { name: 'Team' })).json()) as { id: string }).id
   const made = async (name: string, inWorkspace: boolean) =>

@@ -297,6 +297,8 @@ export interface ListedCanvas {
   name: string
   createdAt: number
   updatedAt: number
+  /** the preview frame stored on its row: `''` for none, null before one was worked out */
+  previewFrameId: string | null
 }
 
 /** The canvases a person may have for good, by their rows, newest change first: those they own, are
@@ -310,6 +312,7 @@ export async function readCanvasesReaching(person: PersonAccess): Promise<Listed
       name: t.canvases.name,
       createdAt: t.canvases.createdAt,
       updatedAt: t.canvases.updatedAt,
+      previewFrameId: t.canvases.previewFrameId,
     })
     .from(t.canvases)
     .leftJoin(t.workspaces, eq(t.workspaces.id, t.canvases.workspaceId))
@@ -350,7 +353,56 @@ export async function readCanvasesReaching(person: PersonAccess): Promise<Listed
     name: r.name,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
+    previewFrameId: r.previewFrameId,
   }))
+}
+
+/** What a list shows of canvases that are not in memory, from their rows: how many frames each has,
+ *  and the frame its preview shows as `store.previewFrameOf` picks it (the preview frame stored on the
+ *  canvas's row, `''` being none; a canvas whose row has none yet, the frame changed last). Two grouped
+ *  queries for them all, the second only for canvases with no stored preview. */
+export async function readListedFrames(
+  canvases: readonly Pick<ListedCanvas, 'access' | 'previewFrameId'>[],
+): Promise<Map<string, { frameCount: number; previewFrameId?: string }>> {
+  if (!canvases.length) return new Map()
+  const unpicked = canvases.flatMap((c) => (c.previewFrameId === null ? [c.access.id] : []))
+  const [counts, newest] = await Promise.all([
+    db
+      .select({ canvasId: t.frames.canvasId, frameCount: sql<number>`count(*)::int` })
+      .from(t.frames)
+      .where(
+        inArray(
+          t.frames.canvasId,
+          canvases.map((c) => c.access.id),
+        ),
+      )
+      .groupBy(t.frames.canvasId),
+    unpicked.length
+      ? db
+          .selectDistinctOn([t.frames.canvasId], { canvasId: t.frames.canvasId, id: t.frames.id })
+          .from(t.frames)
+          .where(inArray(t.frames.canvasId, unpicked))
+          .orderBy(t.frames.canvasId, desc(t.frames.updatedAt))
+      : [],
+  ])
+  const frameCounts = new Map(counts.map((row) => [row.canvasId, row.frameCount]))
+  const newestOf = new Map(newest.map((row) => [row.canvasId, row.id]))
+  return new Map(
+    canvases.map(({ access: { id }, previewFrameId: stored }) => {
+      const previewFrameId = stored === null ? newestOf.get(id) : stored || undefined
+      return [id, { frameCount: frameCounts.get(id) ?? 0, ...(previewFrameId ? { previewFrameId } : {}) }]
+    }),
+  )
+}
+
+/** The names of these canvases, from their rows; a canvas with no row has none. */
+export async function readCanvasNames(canvasIds: readonly string[]): Promise<Map<string, string>> {
+  if (!canvasIds.length) return new Map()
+  const rows = await db
+    .select({ id: t.canvases.id, name: t.canvases.name })
+    .from(t.canvases)
+    .where(inArray(t.canvases.id, [...canvasIds]))
+  return new Map(rows.map((row) => [row.id, row.name]))
 }
 
 /** The canvases anyone signed in may be able to edit without being given them: an edit share link,

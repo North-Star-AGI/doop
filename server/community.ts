@@ -89,7 +89,7 @@ communityRouter.get('/', async (_req, res) => {
  *  name and drops the welcome tour; the source stays untouched apart from
  *  its copy count. */
 communityRouter.post('/:id/copy', async (req, res) => {
-  const source = store.getCanvas(req.params.id)
+  const source = await store.open(req.params.id)
   if (!source || source.publishedAt === undefined || !linkSharingAllowed(source.workspaceId))
     return res.status(404).json({ error: 'not in the gallery' })
   /* where the person's new canvases go: their personal space, or the workspace
