@@ -561,10 +561,12 @@ export const FrameView = memo(function FrameView({
           if (move) drag?.move(move)
           if (released) drag?.up()
         },
-        (selector) => {
-          /* a double-click on a picked group goes into it, else edits */
+        (selector, picked) => {
+          /* a double-click on a picked group goes into it, else edits. The
+             browser's own dblclick may have gone in already: from the pick
+             the press saw, both go to the same layer */
           const at = designOffset(e, frame.rotation)
-          void enterGroup(at).then((entered) => {
+          void enterGroup(at, picked).then((entered) => {
             if (!entered) void enterElementEdit({ selector })
           })
         },
@@ -1943,8 +1945,8 @@ export const FrameView = memo(function FrameView({
   /* a script in the document it shows, a component's framework script included */
   const canEdit = !!frame.html && !stream && !frame.locked && !readOnly && !/<script/i.test(composed)
 
-  async function enterGroup(at: { x: number; y: number }): Promise<boolean> {
-    const selected = pickedHere()
+  /* `selected`: the picked layers to go in from, the ones picked now unless given */
+  async function enterGroup(at: { x: number; y: number }, selected = pickedHere()): Promise<boolean> {
     if (!selected.length) return false
     /* the double-click's own second press; a press started while the frame answers is another */
     const press = elementMove.press()
