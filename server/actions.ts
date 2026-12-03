@@ -3430,7 +3430,9 @@ export async function deleteCanvas(canvasId: string): Promise<boolean> {
   return dropCanvas(canvasId)
 }
 
-const dropCanvas = atomic(function dropCanvas(canvasId: string): boolean {
+/** A canvas whose row is deleted already: the copy this server holds goes, and its viewers are told
+ *  to leave. False when the server does not hold it. */
+export const dropCanvas = atomic(function dropCanvas(canvasId: string): boolean {
   const c = store.deleteCanvas(canvasId)
   forgetLibrary(canvasId)
   if (!c) return false

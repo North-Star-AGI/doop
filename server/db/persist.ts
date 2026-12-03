@@ -14,6 +14,8 @@ import {
   isNotNull,
   isNull,
   lt,
+  ne,
+  notExists,
   notInArray,
   sql,
 } from 'drizzle-orm'
@@ -406,6 +408,56 @@ export async function deleteMember(canvasId: string, userId: string): Promise<vo
     .where(and(eq(t.canvasMembers.canvasId, canvasId), eq(t.canvasMembers.userId, userId)))
 }
 
+/** Account deletion: the canvases only this person can reach, as the rows say: they own it, it is
+ *  in no workspace and nobody else is invited. */
+export async function readCanvasesOnlyFor(userId: string): Promise<string[]> {
+  const othersInvited = db
+    .select({ canvasId: t.canvasMembers.canvasId })
+    .from(t.canvasMembers)
+    .where(and(eq(t.canvasMembers.canvasId, t.canvases.id), ne(t.canvasMembers.userId, userId)))
+  const rows = await db
+    .select({ id: t.canvases.id })
+    .from(t.canvases)
+    .where(and(eq(t.canvases.ownerId, userId), isNull(t.canvases.workspaceId), notExists(othersInvited)))
+  return rows.map((row) => row.id)
+}
+
+/** Account deletion: delete the canvas's row and invites, only while it is still theirs alone (as
+ *  `readCanvasesOnlyFor` found it): a move into a workspace or an invite made meanwhile keeps it.
+ *  False when it kept it. */
+export async function deleteCanvasRowOnlyFor(canvasId: string, userId: string): Promise<boolean> {
+  await pendingRowWrites(canvasId, t.canvases)
+  return db.transaction(async (tx) => {
+    const othersInvited = tx
+      .select({ canvasId: t.canvasMembers.canvasId })
+      .from(t.canvasMembers)
+      .where(and(eq(t.canvasMembers.canvasId, t.canvases.id), ne(t.canvasMembers.userId, userId)))
+    const deleted = await tx
+      .delete(t.canvases)
+      .where(
+        and(
+          eq(t.canvases.id, canvasId),
+          eq(t.canvases.ownerId, userId),
+          isNull(t.canvases.workspaceId),
+          notExists(othersInvited),
+        ),
+      )
+      .returning({ id: t.canvases.id })
+    if (!deleted.length) return false
+    await tx.delete(t.canvasMembers).where(eq(t.canvasMembers.canvasId, canvasId))
+    return true
+  })
+}
+
+/** Account deletion: take the person off every canvas they are invited to. Returns those canvases. */
+export async function deleteMemberships(userId: string): Promise<string[]> {
+  const rows = await db
+    .delete(t.canvasMembers)
+    .where(eq(t.canvasMembers.userId, userId))
+    .returning({ canvasId: t.canvasMembers.canvasId })
+  return rows.map((row) => row.canvasId)
+}
+
 function componentRow(canvasId: string, def: ComponentDef) {
   return {
     canvasId,
@@ -611,6 +663,12 @@ async function writeRow(table: string, id: string, canvasId: string | undefined,
       await pause(wait)
     }
   }
+}
+
+/** Settles once every canvas row write queued so far has, its retries included. */
+export function pendingCanvasRows(): Promise<unknown> {
+  const prefix = `${getTableName(t.canvases)}\0`
+  return Promise.allSettled([...rowWrites].filter(([key]) => key.startsWith(prefix)).map(([, q]) => q.write))
 }
 
 /** Settles once every row write queued so far for this canvas (in `table`, or any) has, its

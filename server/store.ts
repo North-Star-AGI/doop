@@ -1262,16 +1262,23 @@ class Store {
     return c
   }
 
-  /** A workspace stopped sharing beyond the team, and its canvases' share links are closed in the
-   *  database already (server/workspaces.ts): every canvas in it goes private here too, and leaves
-   *  the Community gallery. Returns the ids of the canvases it changed. */
-  closePublicSharing(workspaceId: string): string[] {
+  /** A workspace stopped sharing beyond the team, and its canvases (these) are private in the
+   *  database already, share link and gallery listing (server/workspaces.ts): the copies this server
+   *  holds still shared or listed follow the rows, so it is not undone with the operation. Returns
+   *  the ones it changed. */
+  closePublicSharing(canvasIds: readonly string[]): string[] {
     const closed: string[] = []
-    for (const c of this.canvases.values()) {
-      if (c.workspaceId !== workspaceId || (!c.linkAccess && c.publishedAt === undefined)) continue
+    for (const id of canvasIds) {
+      const c = this.canvases.get(id)
+      if (!c || (!c.linkAccess && c.publishedAt === undefined)) continue
       requireBoundary('store.closePublicSharing')
-      this.closeSharing(c)
-      closed.push(c.id)
+      closed.push(id)
+      delete c.linkAccess
+      delete c.publishedAt
+      delete c.description
+      delete c.category
+      /* and written again after any content save still queued, which holds the listing it had */
+      this.saveCanvasLater(c)
     }
     return closed
   }
@@ -1314,19 +1321,17 @@ class Store {
     return n
   }
 
-  /** A workspace is gone, and its canvases are personal again in the database already
-   *  (server/workspaces.ts): memory follows. Returns the ids of the canvases it moved. */
-  detachWorkspace(workspaceId: string): string[] {
-    const moved: string[] = []
-    for (const c of this.canvases.values()) {
-      if (c.workspaceId !== workspaceId) continue
+  /** A workspace is gone, and these canvases of it are personal again in the database already
+   *  (server/workspaces.ts): the copies this server holds follow the rows. */
+  detachWorkspace(canvasIds: readonly string[]) {
+    for (const id of canvasIds) {
+      const c = this.canvases.get(id)
+      if (!c) continue
       requireBoundary('store.detachWorkspace')
       delete c.workspaceId
       delete c.folderId
       this.accessChanged(c, true)
-      moved.push(c.id)
     }
-    return moved
   }
 
   /* ---- community gallery ---- */
@@ -1419,9 +1424,16 @@ class Store {
     if (!c?.memberIds?.includes(userId)) return false
     requireBoundary('store.removeMember')
     await accessWrite(persist.deleteMember(canvasId, userId))
-    if (this.canvases.get(canvasId) !== c) return false
-    const idx = c.memberIds?.indexOf(userId) ?? -1
-    if (idx !== -1) c.memberIds!.splice(idx, 1)
+    return this.canvases.get(canvasId) === c && this.memberRemoved(canvasId, userId)
+  }
+
+  /** An invite deleted in the database already: the copy this server holds follows the row.
+   *  False when it holds no such invite. */
+  memberRemoved(canvasId: string, userId: string): boolean {
+    const c = this.canvases.get(canvasId)
+    if (!c?.memberIds?.includes(userId)) return false
+    requireBoundary('store.memberRemoved')
+    c.memberIds.splice(c.memberIds.indexOf(userId), 1)
     if (c.memberRoles?.[userId]) {
       const { [userId]: _gone, ...others } = c.memberRoles
       if (Object.keys(others).length) c.memberRoles = others

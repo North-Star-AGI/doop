@@ -129,13 +129,36 @@ it('closes a link opened in the database when its workspace stops sharing, for g
   const workspaceId = (await (await owner.post('/api/workspaces', { name: 'Closed shop' })).json()).id
   const kept = (await (await owner.post('/api/canvases', { name: 'Kept', workspaceId })).json()).id
   await server.settleWrites()
-  await server.sql(`update canvases set link_access = 'view' where id = '${kept}'`)
+  await server.sql(`update canvases set link_access = 'view', published_at = 1 where id = '${kept}'`)
 
   expect((await owner.patch(`/api/workspaces/${workspaceId}`, { linkSharing: 'off' })).status).toBe(200)
   expect((await owner.patch(`/api/workspaces/${workspaceId}`, { linkSharing: 'allowed' })).status).toBe(200)
 
-  const [row] = await server.sql(`select link_access from canvases where id = '${kept}'`)
-  expect(row).toMatchObject({ link_access: null })
+  const [row] = await server.sql(`select link_access, published_at from canvases where id = '${kept}'`)
+  expect(row).toMatchObject({ link_access: null, published_at: null })
+})
+
+it('deletes the canvases and invites of an account as the database has them, rows the server never loaded too', async () => {
+  const leaving = await new Client(server).signUp('leaving@test.dev', 'Leaving')
+  const leavingId = (await (await leaving.get('/api/me')).json()).id
+  const ownerId = (await (await owner.get('/api/me')).json()).id
+  await server.settleWrites()
+  /* rows the server never loaded: one only they reach, and one of the owner's they are invited to */
+  await server.sql(
+    `insert into canvases (id, name, owner_id, created_at, updated_at) values
+     ('unheld-theirs', 'Theirs', '${leavingId}', 0, 0), ('unheld-shared', 'Shared', '${ownerId}', 0, 0)`,
+  )
+  await server.sql(
+    `insert into canvas_members (canvas_id, user_id, added_by, added_at)
+     values ('unheld-shared', '${leavingId}', '${ownerId}', 0)`,
+  )
+
+  expect((await leaving.post('/api/auth/delete-user', { password: 'password12345' })).status).toBe(200)
+
+  /* their first canvas (held) and the unheld one are gone; the shared one stays, without them */
+  expect(await server.sql(`select id from canvases where owner_id = '${leavingId}'`)).toEqual([])
+  expect(await server.sql(`select id from canvases where id = 'unheld-shared'`)).toEqual([{ id: 'unheld-shared' }])
+  expect(await server.sql(`select canvas_id from canvas_members where user_id = '${leavingId}'`)).toEqual([])
 })
 
 it('answers an error and leaves access as it was when the database refuses the change', async () => {

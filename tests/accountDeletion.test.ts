@@ -1,7 +1,8 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 
 const rig = vi.hoisted(() => ({
-  deleted: [] as string[],
+  onlyTheirs: [] as string[],
+  invitedTo: [] as string[],
   workspaces: new Map<string, Set<string>>(),
   dbDeletes: 0,
 }))
@@ -14,6 +15,9 @@ vi.mock('../server/db/persist.ts', () => {
     deleteGuideline: noop,
     deleteToken: noop,
     deleteMember: noop,
+    readCanvasesOnlyFor: async () => rig.onlyTheirs,
+    deleteCanvasRowOnlyFor: async () => ({ onActor: false }),
+    deleteMemberships: async () => rig.invitedTo,
     deleteReference: noop,
     saveCanvas: noop,
     saveCanvasCopy: noop,
@@ -47,12 +51,15 @@ import { disconnectAgent as disconnectLinear } from '../server/linear/jobs.ts'
 
 beforeEach(() => {
   for (const canvas of store.allCanvases()) store.deleteCanvas(canvas.id)
+  rig.onlyTheirs = []
+  rig.invitedTo = []
   rig.workspaces.clear()
   rig.dbDeletes = 0
   vi.clearAllMocks()
 })
 
-it('deletes only the canvases nobody else can reach, and leaves the rest', async () => {
+/* which canvases is Postgres's answer (tests/accessFromDatabase.server.test.ts): here, memory follows it */
+it('deletes the canvases nobody else can reach, and takes the user off the rest', async () => {
   const mine = store.createCanvas('Private board', 'alice')
   const shared = store.createCanvas('Shared board', 'alice')
   await store.addMember(shared.id, 'bob', 'alice')
@@ -60,6 +67,8 @@ it('deletes only the canvases nobody else can reach, and leaves the rest', async
   const theirs = store.createCanvas("Bob's board", 'bob')
   await store.addMember(theirs.id, 'alice', 'bob')
   rig.workspaces.set('ws1', new Set(['alice', 'bob']))
+  rig.onlyTheirs = [mine.id]
+  rig.invitedTo = [theirs.id]
 
   const result = await purgeUserData('alice')
 

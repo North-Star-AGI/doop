@@ -1,9 +1,10 @@
 import { reportError } from './errorReports.ts'
 import { env } from './env.ts'
 import express from 'express'
-import { and, eq, inArray, isNotNull } from 'drizzle-orm'
+import { and, eq, inArray, isNotNull, or } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
+import { pendingCanvasRows } from './db/persist.ts'
 import * as t from './db/schema.ts'
 import * as authSchema from './db/auth-schema.ts'
 import { store } from './store.ts'
@@ -321,6 +322,13 @@ export function onCanvasSharingClosed(listener: (canvasId: string) => void) {
   sharingClosed = listener
 }
 
+/** What makes a canvas private: no share link, no gallery listing. */
+const PRIVATE = { linkAccess: null, publishedAt: null, description: null, category: null }
+
+/** The canvases of a workspace shared by link or listed in the gallery. */
+const sharedOrListedIn = (workspaceId: string) =>
+  and(eq(t.canvases.workspaceId, workspaceId), or(isNotNull(t.canvases.linkAccess), isNotNull(t.canvases.publishedAt)))
+
 /** Allow or stop sharing the workspace's canvases beyond the team. Stopping
  *  makes every canvas in it private at once: its share link goes back to no
  *  access and it leaves the Community gallery, so allowing sharing again
@@ -329,8 +337,8 @@ async function setLinkSharing(id: string, policy: LinkSharingPolicy): Promise<st
   const ws = records.get(id)
   if (!ws) return []
   /* access reads the policy from the database: it is stored before anything answers, and when
-     sharing stops, so is every link the database holds open in it (one opened there by hand
-     included), in the same transaction, so allowing sharing again re-opens nothing by itself */
+     sharing stops, so is every canvas of it the database holds shared or listed (one opened there
+     by hand included), in the same transaction, so allowing sharing again re-opens nothing by itself */
   const updatedAt = Date.now()
   const stored = await accessWrite(
     db.transaction(async (tx) => {
@@ -339,24 +347,28 @@ async function setLinkSharing(id: string, policy: LinkSharingPolicy): Promise<st
         .set({ linkSharing: policy === 'off' ? 'off' : null, updatedAt })
         .where(eq(t.workspaces.id, id))
       if (policy === 'allowed') return []
-      return tx
-        .update(t.canvases)
-        .set({ linkAccess: null })
-        .where(and(eq(t.canvases.workspaceId, id), isNotNull(t.canvases.linkAccess)))
-        .returning({ id: t.canvases.id })
+      return tx.update(t.canvases).set(PRIVATE).where(sharedOrListedIn(id)).returning({ id: t.canvases.id })
     }),
   )
   ws.linkSharing = policy
   ws.updatedAt = updatedAt
   if (policy === 'allowed') return []
-  const closed = store.closePublicSharing(id)
-  const all = [...new Set([...closed, ...stored.map((row) => row.id)])]
+  /* a listing published just before is refused from here on, but its row write may still be on its
+     way (a content save): once every canvas save queued so far has landed, what it listed goes too */
+  await pendingCanvasRows()
+  const late = await accessWrite(
+    db.update(t.canvases).set(PRIVATE).where(sharedOrListedIn(id)).returning({ id: t.canvases.id }),
+  )
+  /* the server's copies of every canvas of it follow, a row made private by hand included */
+  const inWorkspace = await db.select({ id: t.canvases.id }).from(t.canvases).where(eq(t.canvases.workspaceId, id))
+  const held = store.closePublicSharing(inWorkspace.map((row) => row.id))
+  const closed = [...new Set([...[...stored, ...late].map((row) => row.id), ...held])]
   afterCommit(() =>
-    all.forEach((canvasId) => {
+    closed.forEach((canvasId) => {
       sharingClosed(canvasId)
     }),
   )
-  return all
+  return closed
 }
 
 /** Keep approval to approvers, or give it back to everyone who can edit. Open
@@ -406,18 +418,23 @@ async function deleteWorkspace(id: string): Promise<void> {
   if (!ws) return
   if (billing.billingEnabled()) await billing.cancelSubscription(ws)
   /* stored before memory changes: its canvases go back to their owners' personal spaces */
-  await accessWrite(
+  const moved = await accessWrite(
     db.transaction(async (tx) => {
-      await tx.update(t.canvases).set({ workspaceId: null, folderId: null }).where(eq(t.canvases.workspaceId, id))
+      const rows = await tx
+        .update(t.canvases)
+        .set({ workspaceId: null, folderId: null })
+        .where(eq(t.canvases.workspaceId, id))
+        .returning({ id: t.canvases.id })
       await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, id))
       await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, id))
       await tx.delete(t.workspaces).where(eq(t.workspaces.id, id))
+      return rows.map((row) => row.id)
     }),
   )
   records.delete(id)
   const former = [...(members.get(id)?.keys() ?? [])]
   members.delete(id)
-  store.detachWorkspace(id)
+  store.detachWorkspace(moved)
   /* and every open room and actor ticket is decided again: the database may have filed a canvas
      here that the server's copy files elsewhere */
   folders.accessChanged(id)
