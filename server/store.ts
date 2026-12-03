@@ -761,15 +761,13 @@ class Store {
     }
   }
 
-  /** The dashboard row for one canvas. `viewerId` decides only whether the
-   *  canvas is marked as shared-with-me; pass undefined for views that have
-   *  no viewer-relative meaning (the admin index). */
-  private toMeta(c: Canvas, viewerId?: string) {
+  /** The admin index's row for one canvas (a person's dashboard reads its rows from Postgres:
+   *  server/access.ts `listedCanvasesFor`). */
+  private toMeta(c: Canvas) {
     return {
       id: c.id,
       name: c.name,
       ownerId: c.ownerId,
-      shared: viewerId !== undefined ? c.ownerId !== viewerId || undefined : undefined,
       ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}),
       ...(c.folderId ? { folderId: c.folderId } : {}),
       createdAt: c.createdAt,
@@ -831,21 +829,6 @@ class Store {
     this.previewWanted.add(canvasId)
     this.saveCanvasLater(c)
     return c
-  }
-
-  /** Canvases visible to a user: their own, ones they were invited to, and
-   *  every canvas in the workspaces they belong to (the caller resolves
-   *  membership — see workspaces.canvasesFor). Unowned (legacy/seeded)
-   *  canvases are NOT listed — listing them to everyone leaked one user's
-   *  work onto every other user's dashboard. They remain reachable by their
-   *  unguessable id and claimable there. */
-  /** The dashboard rows of the canvases `visible` lets this user see (server/access.ts
-   *  `canvasesFor` decides), most recently changed first. */
-  listCanvases(userId: string, visible: (canvas: Canvas) => boolean) {
-    return [...this.canvases.values()]
-      .filter(visible)
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map((c) => this.toMeta(c, userId))
   }
 
   /** The canvas signup made for this user (server/auth.ts): the oldest one

@@ -79,6 +79,23 @@ it('lets in a workspace member added in the database, with no restart', async ()
 
   expect((await joiner.get(`/api/canvases/${inWorkspace}`)).status).toBe(200)
   expect(await joiner.joinWs(inWorkspace)).toEqual({ kind: 'init' })
+  expect(await listed(joiner)).toContain(inWorkspace)
+})
+
+const listed = async (client: Client) =>
+  ((await (await client.get('/api/canvases')).json()) as { id: string }[]).map((canvas) => canvas.id)
+
+it('lists a canvas the moment it is made, renamed or deleted', async () => {
+  const made = (await (await owner.post('/api/canvases', { name: 'Just made' })).json()).id
+  const [first] = (await (await owner.get('/api/canvases')).json()) as { id: string; name: string }[]
+  expect(first).toMatchObject({ id: made, name: 'Just made' })
+
+  expect((await owner.patch(`/api/canvases/${made}`, { name: 'Just renamed' })).status).toBe(200)
+  const [renamed] = (await (await owner.get('/api/canvases')).json()) as { id: string; name: string }[]
+  expect(renamed).toMatchObject({ id: made, name: 'Just renamed' })
+
+  expect((await owner.delete(`/api/canvases/${made}`)).status).toBe(200)
+  expect(await listed(owner)).not.toContain(made)
 })
 
 /** Join a canvas's room and stay: resolves on its first full state, with how the socket ends. */

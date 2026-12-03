@@ -84,6 +84,7 @@ import {
   canvasRole,
   canvasRoles,
   canvasesFor,
+  listedCanvasesFor,
   connectionsAccess,
   guestCanvasRole,
   hasDurableCanvasAccess,
@@ -1939,11 +1940,10 @@ app.delete('/api/mcp-connections/:clientId', async (req, res) => {
 })
 
 app.get('/api/canvases', async (req, res) => {
-  const list = await canvasesFor(req.user!.id)
+  const list = await listedCanvasesFor(req.user!.id)
   /* the people on each canvas (owner first, then invited members) resolve
      to names in one query — the home tiles wear them as an avatar stack */
-  const peopleIds = new Set<string>()
-  for (const c of list) for (const id of canvasPeopleIds(c.id)) peopleIds.add(id)
+  const peopleIds = new Set(list.flatMap(({ people }) => people))
   const [rows, work] = await Promise.all([
     peopleIds.size
       ? db
@@ -1951,15 +1951,15 @@ app.get('/api/canvases', async (req, res) => {
           .from(authSchema.user)
           .where(inArray(authSchema.user.id, [...peopleIds]))
       : [],
-    actions.agentWorkOf(list.map((c) => c.id)),
+    actions.agentWorkOf(list.map(({ meta }) => meta.id)),
   ])
   const users = new Map<string, { name: string; image: string | null }>(rows.map((r) => [r.id, r]))
   res.json(
-    list.map((c) => {
+    list.map(({ meta: c, people }) => {
       const { agents, active } = work.get(c.id) ?? { agents: [], active: [] }
       return {
         ...c,
-        people: canvasPeopleIds(c.id).map((id) => ({
+        people: people.map((id) => ({
           id,
           name: users.get(id)?.name ?? 'Unknown',
           image: avatarUrl(users.get(id)?.image),
@@ -1970,13 +1970,6 @@ app.get('/api/canvases', async (req, res) => {
     }),
   )
 })
-
-/** owner first, then invited members, each once */
-function canvasPeopleIds(canvasId: string): string[] {
-  const c = store.getCanvas(canvasId)
-  if (!c) return []
-  return [...new Set([...(c.ownerId ? [c.ownerId] : []), ...(c.memberIds ?? [])])]
-}
 
 /* A workspace canvas needs membership and a workspace that may still grow —
    the 402 is what every client turns into the upgrade modal. */

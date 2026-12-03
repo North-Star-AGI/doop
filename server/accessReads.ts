@@ -1,4 +1,4 @@
-import { and, eq, inArray, or, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, or, sql } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import * as t from './db/schema.ts'
 import { isCanvasRole, toLinkAccess, type CanvasRole, type LinkAccess } from '../shared/canvasRole.ts'
@@ -238,6 +238,42 @@ export async function readPeopleAccess(userIds: readonly string[]): Promise<Map<
 
 /* ---- the canvas's side ---- */
 
+/** A canvas row's access columns and its workspace's policies (null when it has none or it is
+ *  gone): what `accessOfRow` reads, with the invites. */
+const accessColumns = {
+  id: t.canvases.id,
+  ownerId: t.canvases.ownerId,
+  linkAccess: t.canvases.linkAccess,
+  workspaceId: t.workspaces.id,
+  folderId: t.canvases.folderId,
+  linkSharing: t.workspaces.linkSharing,
+  approvals: t.workspaces.approvals,
+}
+
+type AccessRow = {
+  id: string
+  ownerId: string | null
+  linkAccess: string | null
+  workspaceId: string | null
+  folderId: string | null
+  linkSharing: string | null
+  approvals: string | null
+  invites: unknown
+}
+
+function accessOfRow(r: AccessRow): CanvasAccess {
+  return {
+    id: r.id,
+    ...(r.ownerId ? { ownerId: r.ownerId } : {}),
+    linkAccess: toLinkAccess(r.linkAccess),
+    ...(r.workspaceId ? { workspaceId: r.workspaceId } : {}),
+    ...(r.workspaceId && r.folderId ? { folderId: r.folderId } : {}),
+    invites: invitesOf(r.invites),
+    linkSharing: r.linkSharing === 'off' ? 'off' : 'allowed',
+    approvals: r.approvals === 'approvers' ? 'approvers' : 'editors',
+  }
+}
+
 /** Canvases' access as their rows hold it, read now: one query whatever their number, with each
  *  one's workspace policies and invites. A canvas with no row is left out. */
 export async function readCanvasesAccess(canvasIds: readonly string[]): Promise<Map<string, CanvasAccess>> {
@@ -246,31 +282,75 @@ export async function readCanvasesAccess(canvasIds: readonly string[]): Promise<
   /* the row, its workspace's policies, and its invites as a list of [user, role] */
   const rows = await db
     .select({
-      id: t.canvases.id,
-      ownerId: t.canvases.ownerId,
-      linkAccess: t.canvases.linkAccess,
-      workspaceId: t.workspaces.id,
-      folderId: t.canvases.folderId,
-      linkSharing: t.workspaces.linkSharing,
-      approvals: t.workspaces.approvals,
+      ...accessColumns,
       invites: sql<unknown>`(select json_agg(json_build_array(${t.canvasMembers.userId}, ${t.canvasMembers.role})) from ${t.canvasMembers} where ${t.canvasMembers.canvasId} = ${t.canvases.id})`,
     })
     .from(t.canvases)
     .leftJoin(t.workspaces, eq(t.workspaces.id, t.canvases.workspaceId))
     .where(ids.length === 1 ? eq(t.canvases.id, ids[0]!) : inArray(t.canvases.id, ids))
-  const found = new Map<string, CanvasAccess>()
-  for (const r of rows)
-    found.set(r.id, {
-      id: r.id,
-      ...(r.ownerId ? { ownerId: r.ownerId } : {}),
-      linkAccess: toLinkAccess(r.linkAccess),
-      ...(r.workspaceId ? { workspaceId: r.workspaceId } : {}),
-      ...(r.workspaceId && r.folderId ? { folderId: r.folderId } : {}),
-      invites: invitesOf(r.invites),
-      linkSharing: r.linkSharing === 'off' ? 'off' : 'allowed',
-      approvals: r.approvals === 'approvers' ? 'approvers' : 'editors',
+  return new Map(rows.map((r) => [r.id, accessOfRow(r)]))
+}
+
+/** A canvas as a list shows it: its access, and the columns of its row a list needs. */
+export interface ListedCanvas {
+  access: CanvasAccess
+  name: string
+  createdAt: number
+  updatedAt: number
+}
+
+/** The canvases a person may have for good, by their rows, newest change first: those they own, are
+ *  invited to, or that sit in one of their workspaces. A superset: the caller decides each one
+ *  (server/access.ts `listedCanvasesFor`). Ownerless canvases are never listed. */
+export async function readCanvasesReaching(person: PersonAccess): Promise<ListedCanvas[]> {
+  const workspaceIds = [...person.workspaces.keys()]
+  const rows = await db
+    .select({
+      ...accessColumns,
+      name: t.canvases.name,
+      createdAt: t.canvases.createdAt,
+      updatedAt: t.canvases.updatedAt,
     })
-  return found
+    .from(t.canvases)
+    .leftJoin(t.workspaces, eq(t.workspaces.id, t.canvases.workspaceId))
+    .where(
+      and(
+        isNotNull(t.canvases.ownerId),
+        or(
+          eq(t.canvases.ownerId, person.userId),
+          inArray(
+            t.canvases.id,
+            db
+              .select({ id: t.canvasMembers.canvasId })
+              .from(t.canvasMembers)
+              .where(eq(t.canvasMembers.userId, person.userId)),
+          ),
+          workspaceIds.length ? inArray(t.canvases.workspaceId, workspaceIds) : undefined,
+        ),
+      ),
+    )
+    .orderBy(desc(t.canvases.updatedAt))
+  /* their invites in a second query: one per row, inside the first, is the slower by half */
+  const members = rows.length
+    ? await db
+        .select({ canvasId: t.canvasMembers.canvasId, userId: t.canvasMembers.userId, role: t.canvasMembers.role })
+        .from(t.canvasMembers)
+        .where(
+          inArray(
+            t.canvasMembers.canvasId,
+            rows.map((r) => r.id),
+          ),
+        )
+        .orderBy(t.canvasMembers.addedAt)
+    : []
+  const invites = new Map<string, [string, string | null][]>()
+  for (const m of members) invites.set(m.canvasId, [...(invites.get(m.canvasId) ?? []), [m.userId, m.role]])
+  return rows.map((r) => ({
+    access: accessOfRow({ ...r, invites: invites.get(r.id) }),
+    name: r.name,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  }))
 }
 
 /** The invites as the query lists them (JSON, parsed by the driver or not): user -> role, null for edit. */

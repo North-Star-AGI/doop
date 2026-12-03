@@ -1,4 +1,4 @@
-import type { Canvas, ClientMessage } from '../shared/types.ts'
+import type { Canvas, CanvasMeta, ClientMessage } from '../shared/types.ts'
 import { higherRole, roleAllows, toLinkAccess, type CanvasRole } from '../shared/canvasRole.ts'
 import {
   MAX_FOLDER_DEPTH,
@@ -13,6 +13,7 @@ import {
   workspacePolicies,
   personAccess,
   readCanvasesAccess,
+  readCanvasesReaching,
   readPeopleAccess,
   type CanvasAccess,
   type FolderNode,
@@ -43,8 +44,9 @@ import { store } from './store.ts'
  * The decisions are pure (`roleFrom` and its neighbours) over what
  * server/accessReads.ts reads from Postgres: the person's side and the
  * canvas's. A canvas with no row gives nobody anything. The helpers read, then
- * decide, so each is async; a list reads the person once and decides each
- * canvas from the server's copy (`canvasRoles`).
+ * decide, so each is async; a person's canvas list reads the person once and
+ * their canvases' rows in one query (`listedCanvasesFor`), and other loops
+ * decide each canvas from the server's copy (`canvasRoles`).
  */
 /**
  * Instance admins. Deliberately NOT consulted by canAccessCanvas: that gate
@@ -299,10 +301,36 @@ export async function canvasRoles(userId: string): Promise<{
   }
 }
 
-/** Every canvas a user has for good, for their dashboard, search and agents. */
-export async function canvasesFor(userId: string) {
-  const { durable } = await canvasRoles(userId)
-  return store.listCanvases(userId, (canvas) => durable(canvas) !== null)
+/** Every canvas a user has for good, newest change first, as their dashboard lists it: read from
+ *  Postgres (accessReads.ts `readCanvasesReaching`), each row decided like a single canvas.
+ *  `people` is its owner, then the people invited to it. */
+export async function listedCanvasesFor(userId: string): Promise<{ meta: CanvasMeta; people: string[] }[]> {
+  const person = await personAccess(userId)
+  const listed = (await readCanvasesReaching(person)).flatMap(({ access, ...row }) => {
+    if (durableFrom(person, access) === null) return []
+    /* its name, last change and frames come from the server's copy: a content save reaches the row
+       a moment after it, and Home shows a rename or an edit at once */
+    const held = store.getCanvas(access.id)
+    const meta: CanvasMeta = {
+      id: access.id,
+      name: held?.name ?? row.name,
+      ownerId: access.ownerId,
+      shared: access.ownerId !== userId || undefined,
+      ...(access.workspaceId ? { workspaceId: access.workspaceId } : {}),
+      ...(access.folderId ? { folderId: access.folderId } : {}),
+      createdAt: row.createdAt,
+      updatedAt: held?.updatedAt ?? row.updatedAt,
+      frameCount: held?.frames.length ?? 0,
+      previewFrameId: held && store.previewFrameOf(held),
+    }
+    return [{ meta, people: [...new Set([...(access.ownerId ? [access.ownerId] : []), ...access.invites.keys()])] }]
+  })
+  return listed.sort((a, b) => b.meta.updatedAt - a.meta.updatedAt)
+}
+
+/** Every canvas a user has for good, for their dashboard, search and agents (`listedCanvasesFor`). */
+export async function canvasesFor(userId: string): Promise<CanvasMeta[]> {
+  return (await listedCanvasesFor(userId)).map(({ meta }) => meta)
 }
 
 /** Is this person the canvas's owner, and still able to edit it for good? What
