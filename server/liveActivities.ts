@@ -4,8 +4,7 @@ import { z } from 'zod'
 import { db } from './db/index.ts'
 import { liveActivities, liveActivityStarters } from './db/schema.ts'
 import { store } from './store.ts'
-import { canvasRoles, hasDurableCanvasAccess } from './access.ts'
-import { roleAllows } from '../shared/canvasRole.ts'
+import { canvasesHeld, hasDurableCanvasAccess } from './access.ts'
 import { canvasesWithOpenTasks, tasksOf } from './actions.ts'
 import { agentActivityState } from '../shared/agentActivity.ts'
 import { apnsConfigured, sendLiveActivityPush } from './apns.ts'
@@ -231,10 +230,13 @@ async function startLiveActivities(send: typeof sendLiveActivityPush, deadline: 
   }
   const now = Math.floor(Date.now() / 1000)
   await forEachBounded(starters, DELIVERY_CONCURRENCY, deadline, async (device) => {
-    /* the device's person's access, read once for every canvas */
-    const { durable } = await canvasRoles(device.userId)
+    /* the device's person's access to those canvases, read once for all of them */
+    const held = await canvasesHeld(
+      device.userId,
+      canvases.map((canvas) => canvas.id),
+    )
     for (const canvas of canvases) {
-      if (!roleAllows(durable(canvas), 'edit')) continue
+      if (!held.has(canvas.id)) continue
       const state = await stateOf(canvas)
       if (!state || (state.phase !== 'working' && state.phase !== 'queued')) continue
       const key = `${device.userId}/${canvas.id}`

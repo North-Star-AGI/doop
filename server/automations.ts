@@ -8,8 +8,7 @@ import * as actions from './actions.ts'
 import * as allowance from './allowance.ts'
 import * as meta from './meta.ts'
 import { AutomationPullError, extensions } from './extensions.ts'
-import { canvasRoles } from './access.ts'
-import { roleAllows } from '../shared/canvasRole.ts'
+import { canvasesHeld } from './access.ts'
 import { getUserName, isBanned } from './auth.ts'
 import { normalizePipeline, roleName } from '../shared/agents.ts'
 import { rosterFor } from './customAgents.ts'
@@ -129,16 +128,27 @@ function scheduleNext(
   return nextRunAt(row.schedule, after)
 }
 
-/** Which canvases the owner durably reaches, their access read once (and before any
- *  transaction, which an access read must not wait inside). */
+/** Which of the canvases an automation names the owner durably reaches, read once (and before
+ *  any transaction, which an access read must not wait inside). A canvas not named is not reached. */
 type Reach = (canvasId: string) => boolean
 
-async function reachOf(ownerId: string): Promise<Reach> {
-  const { durable } = await canvasRoles(ownerId)
-  return (canvasId) => {
-    const canvas = store.getCanvas(canvasId)
-    return !!canvas && roleAllows(durable(canvas), 'edit')
+async function reachOf(ownerId: string, ...named: { steps?: unknown; trigger?: unknown }[]): Promise<Reach> {
+  const held = await canvasesHeld(ownerId, namedCanvases(named))
+  return (canvasId) => held.has(canvasId)
+}
+
+/** The canvases its steps and trigger name, read loosely: a request's input is not checked yet. */
+function namedCanvases(parts: { steps?: unknown; trigger?: unknown }[]): string[] {
+  const ids = new Set<string>()
+  const add = (value: unknown) => {
+    const canvasId: unknown = value && typeof value === 'object' && 'canvasId' in value ? value.canvasId : undefined
+    if (typeof canvasId === 'string') ids.add(canvasId.trim())
   }
+  for (const { steps, trigger } of parts) {
+    if (Array.isArray(steps)) steps.forEach(add)
+    add(trigger)
+  }
+  return [...ids]
 }
 
 /** Every step's canvas must be one the owner durably reaches — a share-link
@@ -187,7 +197,7 @@ function parseInput(
 }
 
 export async function createAutomation(ownerId: string, body: AutomationInput): Promise<Automation | string> {
-  const parsed = parseInput(body, await reachOf(ownerId))
+  const parsed = parseInput(body, await reachOf(ownerId, body))
   if (typeof parsed === 'string') return parsed
   const now = Date.now()
   const row: AutomationRow = {
@@ -211,7 +221,13 @@ export async function updateAutomation(
   /* read, merge and write under a row lock: the next run is derived from
      the row as it is AFTER this request, never from a copy another request
      may already have changed */
-  const reaches = await reachOf(ownerId)
+  /* the canvases the row names, read before the lock: one it names only after a change made
+     meanwhile is not reached, and the update is refused */
+  const [stored] = await db
+    .select({ steps: automations.steps, trigger: automations.trigger })
+    .from(automations)
+    .where(and(eq(automations.id, id), eq(automations.ownerId, ownerId)))
+  const reaches = await reachOf(ownerId, body, stored ?? {})
   const out = await db.transaction(async (tx) => {
     const [current] = await tx
       .select()
@@ -473,7 +489,7 @@ export async function advanceRun(id: string): Promise<void> {
       if (await isBanned(row.ownerId)) throw new StepError('The automation owner’s account is suspended')
       const incomplete = incompleteReason(state.steps)
       if (incomplete) throw new StepError(incomplete)
-      const bad = checkCanvases(await reachOf(row.ownerId), state.steps)
+      const bad = checkCanvases(await reachOf(row.ownerId, { steps: state.steps }), state.steps)
       if (bad) throw new StepError(bad)
       if (!state.sources.every(sourceIsCurrent))
         throw new StepError('An approved source changed or returned to draft. Review and approve it again.')
@@ -565,10 +581,14 @@ export async function runAutomation(
   id: string,
   opts: { scheduled?: boolean; approved?: boolean } = {},
 ): Promise<AutomationRun | undefined> {
-  /* the owner's reach is read first: an automation's owner never changes */
-  const [owner] = await db.select({ ownerId: automations.ownerId }).from(automations).where(eq(automations.id, id))
+  /* the owner's reach on the canvas it watches is read first: an automation's owner never
+     changes, and a canvas it watches only after a change made meanwhile is not reached */
+  const [owner] = await db
+    .select({ ownerId: automations.ownerId, trigger: automations.trigger })
+    .from(automations)
+    .where(eq(automations.id, id))
   if (!owner) return undefined
-  const reaches = await reachOf(owner.ownerId)
+  const reaches = await reachOf(owner.ownerId, owner)
   const run = await db.transaction(async (tx) => {
     const [row] = await tx.select().from(automations).where(eq(automations.id, id)).for('update')
     if (!row || !row.enabled) return undefined

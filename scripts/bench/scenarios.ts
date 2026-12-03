@@ -170,6 +170,10 @@ export async function scenarios(server: Server, env: Record<string, string>, see
   await row('agent get_canvas', QUICK_ROUNDS, async () => {
     await mcpCall(server, key, 'get_canvas', { canvas_id: canvasId, agent_name: AGENT })
   })
+  /* a component tool: the path that reads other canvases' access (libraries, sources) */
+  await row('agent list_components', QUICK_ROUNDS, async () => {
+    await mcpCall(server, key, 'list_components', { canvas_id: canvasId, agent_name: AGENT })
+  })
   /* an agent's stream: create_frame (its own row), then eight append_frame_html calls into it */
   const STREAMS = 15
   const frameIds: string[] = []

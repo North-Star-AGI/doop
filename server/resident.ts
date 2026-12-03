@@ -88,8 +88,8 @@ import {
   libraryFeatureEvent,
   runComponentTool,
 } from './componentTools.ts'
-import { canApproveCanvas, canvasRole, canvasRoles } from './access.ts'
-import { roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
+import { canApproveCanvas, canvasRole, canvasesFor } from './access.ts'
+import { roleAllows } from '../shared/canvasRole.ts'
 import {
   PreviewQueryError,
   previewCombinations,
@@ -2781,23 +2781,17 @@ async function runResidentTool(
         const canvas = store.getCanvas(canvasId)
         if (!canvas) return fail('canvas not found')
         const reader = readerOf(runState)
-        /* the canvases a tool reads are decided from this server's copy, the reader's access read
-           once; one it changes is asked of the database as it is reached */
-        const readerRoles = reader ? await canvasRoles(reader) : undefined
-        const may = (roles: typeof readerRoles, id: string, need: CanvasRole) => {
-          const other = store.getCanvas(id)
-          return !!other && roleAllows(roles?.role(other), need)
-        }
+        /* the other canvases a tool reaches are asked of the database as it reaches each */
         const outcome = await runComponentTool(block.name, block.input as Record<string, unknown>, {
           canvas,
           actor,
           /* libraries are read as the person who asked: their canvases, and no one else's */
-          canRead: (id) => id === canvasId || may(readerRoles, id, 'view'),
+          canRead: async (id) => id === canvasId || (!!reader && (await canReadCanvas(reader, id))),
           /* other canvases are changed only where the person who asked may edit: a run nobody
              asked for (an automation, billed to its payer) changes none of them */
           canEdit: async (id) =>
             id === canvasId || (!!runState.requesterId && (await canEditCanvas(runState.requesterId, id))),
-          readableCanvases: () => readerRoles?.held() ?? [canvas],
+          readableCanvases: async () => (reader ? await canvasesFor(reader) : [canvas]),
           /* publishing is the requester's to do; a run nobody asked for publishes only where everyone may */
           userId: runState.requesterId,
           surface: 'resident',

@@ -47,7 +47,7 @@ async function canvasWith(components: Record<string, string>) {
         canRead: () => true,
         canEdit: () => true,
         userId: undefined,
-        readableCanvases: () => [],
+        readableCanvases: async () => [],
       },
     )
     if (!outcome.ok) throw new Error(outcome.error)
@@ -292,7 +292,7 @@ describe('an agent write that leaves a <doop-use> open (#528)', () => {
       canRead: () => true,
       canEdit: () => true,
       userId: undefined,
-      readableCanvases: () => [],
+      readableCanvases: async () => [],
     }
     const made = await runComponentTool(
       'create_component',

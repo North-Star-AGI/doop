@@ -51,10 +51,13 @@ export async function updateLibraryConsumers(
     canvases: [],
     skipped: [],
   }
-  const waiting = libraryConsumers(library).filter((consumer) => consumer.update_waiting)
+  const waiting = (await libraryConsumers(library)).filter((consumer) => consumer.update_waiting)
   type Consumer = (typeof waiting)[number]
+  /* the ones this account may open, asked once before the walk */
+  const opened = await Promise.all(waiting.map(async (consumer) => options.canRead(consumer.canvas_id)))
+  const readable = new Set(waiting.filter((_, index) => opened[index]).map((consumer) => consumer.canvas_id))
   const named = (consumer: Consumer) =>
-    options.canRead(consumer.canvas_id) ? { canvas_id: consumer.canvas_id, canvas_name: consumer.canvas_name } : {}
+    readable.has(consumer.canvas_id) ? { canvas_id: consumer.canvas_id, canvas_name: consumer.canvas_name } : {}
   const noEditAccess = (consumer: Consumer): LibrarySkippedConsumer => ({
     ...named(consumer),
     reason: 'no_edit_access',
@@ -155,7 +158,7 @@ async function notReached<Consumer extends { canvas_id: string }>(
   noEditAccess: (consumer: Consumer) => LibrarySkippedConsumer,
   options: LibraryUpdateOptions,
 ) {
-  const using = new Set(libraryConsumers(library).map((consumer) => consumer.canvas_id))
+  const using = new Set((await libraryConsumers(library)).map((consumer) => consumer.canvas_id))
   for (const consumer of rest) {
     if (!using.has(consumer.canvas_id)) continue
     report.skipped.push(

@@ -333,7 +333,7 @@ const context = (canvas: Canvas): ToolContext => ({
   actor,
   canRead: () => true,
   canEdit: () => true,
-  readableCanvases: () => [canvas],
+  readableCanvases: async () => [canvas],
   userId: undefined,
 })
 

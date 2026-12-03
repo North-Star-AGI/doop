@@ -6,6 +6,7 @@ import {
   automationApprovals,
   automationRuns,
   automations,
+  canvases,
   integrations,
   slackInstallations,
   tasks,
@@ -259,7 +260,8 @@ it('enforces canvas access both at setup and at execution', async () => {
   const a = await workflow([agent(), slack()])
   approve()
   await tickWorkflows()
-  canvas.ownerId = 'someone-else'
+  /* access is read from the canvas's row */
+  await db.update(canvases).set({ ownerId: 'someone-else' }).where(eq(canvases.id, canvas.id))
   await advanceRun((await rawRun(a.id)).id)
   expect((await runs(a.id))[0]!.status).toBe('failed')
   expect(sent).toHaveLength(0)

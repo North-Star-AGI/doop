@@ -1,5 +1,5 @@
 import type { Canvas, CanvasMeta, ClientMessage } from '../shared/types.ts'
-import { higherRole, roleAllows, toLinkAccess, type CanvasRole } from '../shared/canvasRole.ts'
+import { higherRole, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import {
   MAX_FOLDER_DEPTH,
   accessRole,
@@ -10,7 +10,6 @@ import {
 } from '../shared/folders.ts'
 import {
   accessOn,
-  workspacePolicies,
   personAccess,
   readCanvasesAccess,
   readCanvasesReaching,
@@ -18,7 +17,6 @@ import {
   type CanvasAccess,
   type FolderNode,
   type PersonAccess,
-  type WorkspacePolicies,
 } from './accessReads.ts'
 import { store } from './store.ts'
 
@@ -45,8 +43,9 @@ import { store } from './store.ts'
  * server/accessReads.ts reads from Postgres: the person's side and the
  * canvas's. A canvas with no row gives nobody anything. The helpers read, then
  * decide, so each is async; a person's canvas list reads the person once and
- * their canvases' rows in one query (`listedCanvasesFor`), and other loops
- * decide each canvas from the server's copy (`canvasRoles`).
+ * their canvases' rows in one query (`listedCanvasesFor`), and a loop over
+ * several canvases reads the person once and those canvases' rows in one
+ * query (`canvasesAllowing`, `canvasesHeld`).
  */
 /**
  * Instance admins. Deliberately NOT consulted by canAccessCanvas: that gate
@@ -145,38 +144,22 @@ function guestRoleFrom(canvas: CanvasAccess | undefined): 'view' | null {
 /* ---- reading, then deciding ---- */
 
 /** The canvas's access as the database has it; undefined when it has no row. */
-async function canvasAccess(canvas: Canvas): Promise<CanvasAccess | undefined> {
+async function canvasAccess(canvas: Pick<Canvas, 'id'>): Promise<CanvasAccess | undefined> {
   return (await readCanvasesAccess([canvas.id])).get(canvas.id)
-}
-
-/** The canvas's access as this server's copy has it: for lists, which loop over memory until
- *  they move to SQL (the server-state plan's step 5), with its workspace's policies as read. A
- *  workspace canvas whose policies were not read is decided closed: no share link, approval to
- *  approvers. */
-function fromMemory(canvas: Canvas, policies?: WorkspacePolicies): CanvasAccess {
-  return {
-    id: canvas.id,
-    ...(canvas.ownerId ? { ownerId: canvas.ownerId } : {}),
-    linkAccess: toLinkAccess(canvas.linkAccess),
-    ...(canvas.workspaceId ? { workspaceId: canvas.workspaceId } : {}),
-    ...(canvas.workspaceId && canvas.folderId ? { folderId: canvas.folderId } : {}),
-    invites: new Map((canvas.memberIds ?? []).map((id) => [id, canvas.memberRoles?.[id] ?? 'edit'])),
-    linkSharing: !canvas.workspaceId ? 'allowed' : (policies?.linkSharing ?? 'off'),
-    approvals: !canvas.workspaceId ? 'editors' : (policies?.approvals ?? 'approvers'),
-  }
 }
 
 /** The person and the canvas, for one decision (accessReads.ts `accessOn`). */
 async function both(
   userId: string | undefined,
-  canvas: Canvas,
+  canvas: Pick<Canvas, 'id'>,
 ): Promise<[PersonAccess | undefined, CanvasAccess | undefined]> {
   if (!userId) return [undefined, await canvasAccess(canvas)]
   return accessOn(userId, canvas.id)
 }
 
-/** What this user may do on this canvas, or null for no access at all. */
-export async function canvasRole(userId: string | undefined, canvas: Canvas): Promise<CanvasRole | null> {
+/** What this user may do on this canvas, or null for no access at all. Only its id is read: a
+ *  canvas this server does not hold is decided from its row like any other. */
+export async function canvasRole(userId: string | undefined, canvas: Pick<Canvas, 'id'>): Promise<CanvasRole | null> {
   return roleFrom(...(await both(userId, canvas)))
 }
 
@@ -264,41 +247,36 @@ export async function connectionsAccess(
   })
 }
 
-/** One person's roles on the canvases this server holds: their access read once, each canvas
- *  decided from its copy in memory. For lists and loops over many canvases, which move to SQL
- *  with the server-state plan's step 5; one canvas on its own is decided by `canvasRole`. */
-export async function canvasRoles(userId: string): Promise<{
-  role: (canvas: Canvas) => CanvasRole | null
-  durable: (canvas: Canvas) => CanvasRole | null
-  /** the canvases they have for good, newest first */
-  held: () => Canvas[]
-}> {
-  const person = await personAccess(userId)
-  /* in one query, the policies of the workspaces that can matter: those holding a canvas shared by
-     link (a workspace that switched link sharing off closes every link in it), and those of their
-     own canvases they are not in (a canvas whose workspace is gone is its owner's) */
-  const asked = new Set<string>()
-  for (const canvas of store.allCanvases()) {
-    if (!canvas.workspaceId) continue
-    if (canvas.linkAccess || (canvas.ownerId === userId && !person.workspaces.has(canvas.workspaceId)))
-      asked.add(canvas.workspaceId)
-  }
-  const policies = await workspacePolicies([...asked])
-  const access = (canvas: Canvas) => {
-    const held = fromMemory(canvas, canvas.workspaceId ? policies.get(canvas.workspaceId) : undefined)
-    if (held.workspaceId && asked.has(held.workspaceId) && !policies.has(held.workspaceId)) delete held.workspaceId
-    return held
-  }
-  const durable = (canvas: Canvas) => durableFrom(person, access(canvas))
-  return {
-    role: (canvas) => roleFrom(person, access(canvas)),
-    durable,
-    held: () =>
-      store
-        .allCanvases()
-        .filter((canvas) => durable(canvas) !== null)
-        .sort((a, b) => b.updatedAt - a.updatedAt),
-  }
+/** Which of these canvases this person may use at `need` at least (view unless asked), share link
+ *  included: their access (cached while fresh) and the canvases' rows in one query, each decided
+ *  like a single canvas. Signed out, nothing. For a loop over several canvases; one on its own is
+ *  `canvasRole`. */
+export async function canvasesAllowing(
+  userId: string | undefined,
+  canvasIds: readonly string[],
+  need: CanvasRole = 'view',
+): Promise<Set<string>> {
+  return decideEach(userId, canvasIds, (person, canvas) => roleAllows(roleFrom(person, canvas), need))
+}
+
+/** Which of these canvases this person has for good at `need` at least (edit unless asked): as
+ *  `canvasesAllowing`, never counting a share link (`hasDurableCanvasAccess`). */
+export async function canvasesHeld(
+  userId: string | undefined,
+  canvasIds: readonly string[],
+  need: CanvasRole = 'edit',
+): Promise<Set<string>> {
+  return decideEach(userId, canvasIds, (person, canvas) => roleAllows(durableFrom(person, canvas), need))
+}
+
+async function decideEach(
+  userId: string | undefined,
+  canvasIds: readonly string[],
+  allows: (person: PersonAccess, canvas: CanvasAccess) => boolean,
+): Promise<Set<string>> {
+  if (!userId || !canvasIds.length) return new Set()
+  const [person, canvases] = await Promise.all([personAccess(userId), readCanvasesAccess(canvasIds)])
+  return new Set([...canvases.values()].filter((canvas) => allows(person, canvas)).map((canvas) => canvas.id))
 }
 
 /** Every canvas a user has for good, newest change first, as their dashboard lists it: read from

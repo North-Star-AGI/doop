@@ -10,6 +10,7 @@ import {
 import { sameMarkup, sameMarkupList } from '../shared/attrAngles.ts'
 import type { Canvas } from '../shared/types.ts'
 import { libraryLandingPageId } from '../shared/pages.ts'
+import { workspaceCanvasIds } from './accessReads.ts'
 import * as persist from './db/persist.ts'
 import { afterCommit, recordUndo } from './journal.ts'
 import * as folders from './folders.ts'
@@ -56,6 +57,13 @@ export function publishedOn(canvasId: string): LibraryComponent[] {
 
 export function isLibrary(canvasId: string): boolean {
   return publishedOn(canvasId).length > 0
+}
+
+/** Every canvas of a workspace, listed from Postgres: the canvases asked whether they use one
+ *  of its libraries (server/componentActions.ts `libraryConsumers`). */
+export async function workspaceCanvases(workspaceId: string): Promise<Canvas[]> {
+  const ids = await workspaceCanvasIds(workspaceId)
+  return ids.flatMap((id) => store.getCanvas(id) ?? [])
 }
 
 /** Where a library canvas opens: see `libraryLandingPageId`. Reads frame

@@ -5,7 +5,7 @@
 
      vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
 */
-import type { CanvasAccess, FolderNode, PersonAccess, WorkspacePolicies } from '../server/accessReads.ts'
+import type { CanvasAccess, FolderNode, ListedCanvas, PersonAccess } from '../server/accessReads.ts'
 import { toLinkAccess } from '../shared/canvasRole.ts'
 import type { FolderRole } from '../shared/folders.ts'
 import type { WorkspaceRole } from '../shared/types.ts'
@@ -19,10 +19,14 @@ function tried<T>(read: () => T, fallback: T): T {
   }
 }
 
-/* read when asked, not when this module loads: those modules import the one this stands in for */
+/* read when asked, not when this module loads: those modules import the one this stands in for.
+   Imported once: two dynamic imports of a mocked module racing each other can be handed the
+   real one */
+let modules: Promise<[typeof import('../server/workspaces.ts'), typeof import('../server/folders.ts')]> | undefined
+
 async function person(userId: string): Promise<PersonAccess> {
-  const workspaces = await import('../server/workspaces.ts')
-  const folders = await import('../server/folders.ts')
+  modules ??= Promise.all([import('../server/workspaces.ts'), import('../server/folders.ts')])
+  const [workspaces, folders] = await modules
   const { store } = await import('../server/store.ts')
   /* the workspaces they are in: as the module lists them, or as a mock answers for its canvases */
   const candidates = new Set(tried(() => workspaces.workspaceIdsFor(userId), [] as string[]))
@@ -87,9 +91,37 @@ export async function readCanvasesAccess(canvasIds: readonly string[]): Promise<
   return found
 }
 
-/* every workspace is there, sharing by link and approving as editors */
-export async function workspacePolicies(ids: readonly string[]): Promise<Map<string, WorkspacePolicies>> {
-  return new Map(ids.map((id) => [id, { linkSharing: 'allowed', approvals: 'editors' }]))
+/* every canvas the store holds with an owner, newest change first: the caller decides each one */
+export async function readCanvasesReaching(): Promise<ListedCanvas[]> {
+  const { store } = await import('../server/store.ts')
+  const held = store
+    .allCanvases()
+    .filter((c) => c.ownerId)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+  return Promise.all(
+    held.map(async (c) => ({
+      access: (await canvas(c.id))!,
+      name: c.name,
+      createdAt: c.createdAt,
+      updatedAt: c.updatedAt,
+    })),
+  )
+}
+
+export async function canvasIdsOpenToEdit(): Promise<string[]> {
+  const { store } = await import('../server/store.ts')
+  return store
+    .allCanvases()
+    .filter((c) => c.linkAccess === 'edit' || !c.ownerId)
+    .map((c) => c.id)
+}
+
+export async function workspaceCanvasIds(workspaceId: string): Promise<string[]> {
+  const { store } = await import('../server/store.ts')
+  return store
+    .allCanvases()
+    .filter((canvas) => canvas.workspaceId === workspaceId)
+    .map((canvas) => canvas.id)
 }
 
 export async function accessWrite<T>(write: PromiseLike<T>): Promise<T> {

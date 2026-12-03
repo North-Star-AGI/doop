@@ -550,9 +550,15 @@ function optionalView(asked: boolean | undefined, canvasId: string, def: Compone
 /** The canvases the components on `canvasId` came from that the caller may read: every
  *  canvas a pull there could ask about (`syncComponent` asks only of a component's source),
  *  so a sync command carries the caller's read check as data, answering as it would have. */
-export function readableSources(canvasId: string, canRead: (canvasId: string) => boolean): string[] {
-  const sources = new Set(store.getComponents(canvasId).flatMap((def) => (def.source ? [def.source.canvasId] : [])))
-  return [...sources].filter((id) => canRead(id))
+export async function readableSources(
+  canvasId: string,
+  canRead: (canvasId: string) => boolean | Promise<boolean>,
+): Promise<string[]> {
+  const sources = [
+    ...new Set(store.getComponents(canvasId).flatMap((def) => (def.source ? [def.source.canvasId] : []))),
+  ]
+  const readable = await Promise.all(sources.map(async (id) => canRead(id)))
+  return sources.filter((_, index) => readable[index])
 }
 
 /** Carry the tokens of components a frame write took up, through the entry, once that write

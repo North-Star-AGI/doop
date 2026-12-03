@@ -6,6 +6,7 @@ import {
   importableEntry,
   libraryEntry,
   LibraryPlanError,
+  consumersAmong,
   libraryConsumers,
   LibraryPublisherError,
   libraryStatus,
@@ -16,12 +17,14 @@ import {
 } from './componentActions.ts'
 import {
   hydrateLibraries,
+  isLibrary,
   landingPageOf,
   libraryBlock,
   librariesForCanvas,
   librariesOfWorkspace,
   originOf,
   snapshotAsDef,
+  workspaceCanvases,
 } from './componentLibrary.ts'
 import { z } from 'zod'
 import { previewDocument } from './componentPreview.ts'
@@ -82,8 +85,9 @@ import {
   canManageCanvas,
   canvasAccessFor,
   canvasRole,
-  canvasRoles,
+  canvasesAllowing,
   canvasesFor,
+  canvasesHeld,
   listedCanvasesFor,
   connectionsAccess,
   guestCanvasRole,
@@ -3271,7 +3275,15 @@ app.get('/api/canvases/:id/library', async (req, res) => {
   const canvas = await requireCanvas(req, res, req.params.id, 'view')
   if (!canvas) return
   const block = libraryBlock(canvas)
-  const roles = await canvasRoles(req.user!.id)
+  /* as a library: the canvases still on an older publication, among those this person can
+     open. A canvas that has published nothing has none behind it, and is not asked */
+  const behind = (isLibrary(canvas.id) ? await libraryConsumers(canvas) : []).filter(
+    (consumer) => consumer.update_waiting,
+  )
+  const visible = await canvasesAllowing(
+    req.user!.id,
+    behind.map((consumer) => consumer.canvas_id),
+  )
   res.json({
     billing: billing.billingEnabled(),
     entitled: !block,
@@ -3286,13 +3298,11 @@ app.get('/api/canvases/:id/library', async (req, res) => {
         ? [{ id: def.id, name: def.name, instances: usageOf(canvas, def.id).instances }]
         : []
     }),
-    /* as a library: the canvases still on an older publication, among those this person can open */
-    behind: libraryConsumers(canvas).flatMap((consumer) => {
-      const other = store.getCanvas(consumer.canvas_id)
-      return consumer.update_waiting && other && roleAllows(roles.role(other), 'view')
+    behind: behind.flatMap((consumer) =>
+      consumer.update_waiting && visible.has(consumer.canvas_id)
         ? [{ id: consumer.canvas_id, name: consumer.canvas_name, components: consumer.update_waiting }]
-        : []
-    }),
+        : [],
+    ),
   })
 })
 
@@ -3321,11 +3331,7 @@ app.post(
     const canvas = await requireCanvas(req, res, req.params.id, 'edit')
     if (!canvas) return
     const userId = req.user!.id
-    const roles = await canvasRoles(userId)
-    const canRead = (id: string) => {
-      const other = store.getCanvas(id)
-      return !!other && roleAllows(roles.role(other), 'view')
-    }
+    const canRead = async (id: string) => roleAllows(await canvasRole(userId, { id }), 'view')
     /* each canvas's edit right is read as the walk reaches it: access lost meanwhile counts */
     const canEdit = async (id: string) => {
       const other = store.getCanvas(id)
@@ -3364,35 +3370,38 @@ app.delete('/api/canvases/:id/library', async (req, res) => {
   componentRoute(res, () => unpublishFromLibrary(canvas.id, body.components, userActor(req), req.user!.id))
 })
 
-function workspaceLibraryConsumers(libraryCanvasId: string) {
-  const library = store.getCanvas(libraryCanvasId)
-  return library ? libraryConsumers(library) : []
-}
-
 /* a workspace's libraries, for its own page: members only, like its fonts */
 app.get('/api/workspaces/:id/libraries', async (req, res) => {
   if (!workspaces.isWorkspaceMember(req.params.id, req.user!.id))
     return res.status(404).json({ error: 'workspace not found' })
+  /* a library serves the canvases of its workspace: those are the ones asked what they use.
+     One that cannot be read just now is not counted */
+  const inWorkspace = await workspaceCanvases(req.params.id)
   /* the ones this person can open: a library in a private folder is listed to the people inside */
-  const roles = await canvasRoles(req.user!.id)
-  const theirs = librariesOfWorkspace(req.params.id).filter((library) => {
-    const source = store.getCanvas(library.canvasId)
-    return !!source && roleAllows(roles.durable(source), 'view')
-  })
+  const libraries = librariesOfWorkspace(req.params.id)
+  const held = await canvasesHeld(
+    req.user!.id,
+    libraries.map((library) => library.canvasId),
+    'view',
+  )
   res.json(
-    theirs.map((library) => ({
-      id: library.canvasId,
-      name: library.name,
-      components: library.components.length,
-      publishedAt: Math.max(...library.components.map((entry) => entry.publishedAt)),
-      usedBy: store
-        .allCanvases()
-        .filter((other) =>
-          (other.components ?? []).some((def) => def.source?.library && def.source.canvasId === library.canvasId),
-        ).length,
-      /* how many of them are on an older publication: what "Update everywhere" would reach */
-      behind: workspaceLibraryConsumers(library.canvasId).filter((consumer) => consumer.update_waiting).length,
-    })),
+    libraries.flatMap((library) => {
+      const source = store.getCanvas(library.canvasId)
+      if (!source || !held.has(library.canvasId)) return []
+      return [
+        {
+          id: library.canvasId,
+          name: library.name,
+          components: library.components.length,
+          publishedAt: Math.max(...library.components.map((entry) => entry.publishedAt)),
+          usedBy: inWorkspace.filter((other) =>
+            (other.components ?? []).some((def) => def.source?.library && def.source.canvasId === library.canvasId),
+          ).length,
+          /* how many of them are on an older publication: what "Update everywhere" would reach */
+          behind: consumersAmong(source, inWorkspace).filter((consumer) => consumer.update_waiting).length,
+        },
+      ]
+    }),
   )
 })
 
@@ -3551,16 +3560,16 @@ app.post(
   writeRoute<ComponentParams>(async (req, res) => {
     const canvas = await requireCanvas(req, res, req.params.id, 'edit')
     if (!canvas) return
-    const roles = await canvasRoles(req.user!.id)
-    const canRead = (id: string) => {
-      const other = store.getCanvas(id)
-      return !!other && roleAllows(roles.role(other), 'view')
-    }
+    /* the canvases its components came from that this person may read */
+    const userId = req.user!.id
+    const readable = await readableSources(canvas.id, async (id) =>
+      roleAllows(await canvasRole(userId, { id }), 'view'),
+    )
     await componentRoute(res, async () => {
       const result = await runCanvasWrite(canvas.id, {
         type: 'sync-component',
         component: req.params.componentId,
-        readable: readableSources(canvas.id, canRead),
+        readable,
         actor: userActor(req),
       })
       if (result.updated && result.component.source?.library)

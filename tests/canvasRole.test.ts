@@ -56,12 +56,6 @@ vi.mock('../server/accessReads.ts', () => {
     readPeopleAccess: async (ids: string[]) => new Map(ids.map((id) => [id, person(id)])),
     readCanvasesAccess: async (ids: string[]) =>
       new Map(ids.flatMap((id) => (world.canvases.has(id) ? [[id, row(world.canvases.get(id) as Canvas)]] : []))),
-    workspacePolicies: async (ids: string[]) =>
-      new Map(
-        ids
-          .filter((id) => world.members[id])
-          .map((id) => [id, { linkSharing: id === 'ws-locked' ? 'off' : 'allowed', approvals: world.approvals }]),
-      ),
   }
 })
 
@@ -72,7 +66,8 @@ const {
   canEditCanvas,
   canManageCanvas,
   canvasRole,
-  canvasRoles,
+  canvasesAllowing,
+  canvasesHeld,
   guestCanvasRole,
   hasDurableCanvasAccess,
   roomMessageNeeds,
@@ -135,17 +130,17 @@ describe('canvasRole', () => {
     },
   )
 
-  it('closes such a link for lists and loops over many canvases too (a component import, say)', async () => {
+  it('decides several canvases from their rows alone, none of them held in memory', async () => {
     const locked = canvas({ linkAccess: 'edit', workspaceId: 'ws-locked' })
     const open = canvas({ linkAccess: 'view' })
-    const listed = vi.spyOn(store, 'allCanvases').mockReturnValue([locked, open])
-    try {
-      const roles = await canvasRoles('stranger')
-      expect(roles.role(locked)).toBeNull()
-      expect(roles.role(open)).toBe('view')
-    } finally {
-      listed.mockRestore()
-    }
+    const ids = [locked.id, open.id, 'no-such-canvas']
+    expect(store.getCanvas(open.id)).toBeUndefined()
+    expect(await canvasesAllowing('stranger', ids)).toEqual(new Set([open.id]))
+    expect(await canvasesAllowing('stranger', ids, 'edit')).toEqual(new Set())
+    /* a share link is never held for good */
+    expect(await canvasesHeld('stranger', ids, 'view')).toEqual(new Set())
+    expect(await canvasesHeld('owner', ids)).toEqual(new Set([locked.id, open.id]))
+    expect(await canvasesAllowing(undefined, ids)).toEqual(new Set())
   })
 
   it('keeps ownerless legacy canvases open so they can be claimed', async () => {

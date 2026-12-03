@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, or, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import * as t from './db/schema.ts'
 import { isCanvasRole, toLinkAccess, type CanvasRole, type LinkAccess } from '../shared/canvasRole.ts'
@@ -353,6 +353,28 @@ export async function readCanvasesReaching(person: PersonAccess): Promise<Listed
   }))
 }
 
+/** The canvases anyone signed in may be able to edit without being given them: an edit share link,
+ *  or no owner (a legacy canvas). A superset: the caller decides each one (a workspace can close
+ *  its links). */
+export async function canvasIdsOpenToEdit(): Promise<string[]> {
+  const rows = await db
+    .select({ id: t.canvases.id })
+    .from(t.canvases)
+    .where(or(eq(t.canvases.linkAccess, 'edit'), isNull(t.canvases.ownerId)))
+  return rows.map((row) => row.id)
+}
+
+/** The ids of a workspace's canvases, oldest first, as their rows say: where its libraries are asked
+ *  who uses them (server/componentLibrary.ts `workspaceCanvases`). */
+export async function workspaceCanvasIds(workspaceId: string): Promise<string[]> {
+  const rows = await db
+    .select({ id: t.canvases.id })
+    .from(t.canvases)
+    .where(eq(t.canvases.workspaceId, workspaceId))
+    .orderBy(t.canvases.createdAt, t.canvases.id)
+  return rows.map((row) => row.id)
+}
+
 /** The invites as the query lists them (JSON, parsed by the driver or not): user -> role, null for edit. */
 function invitesOf(value: unknown): Map<string, CanvasRole> {
   const list: unknown = typeof value === 'string' ? JSON.parse(value) : value
@@ -362,27 +384,4 @@ function invitesOf(value: unknown): Map<string, CanvasRole> {
     if (Array.isArray(entry) && typeof entry[0] === 'string')
       invites.set(entry[0], isCanvasRole(entry[1]) ? entry[1] : 'edit')
   return invites
-}
-
-export interface WorkspacePolicies {
-  linkSharing: LinkSharingPolicy
-  approvals: ApprovalPolicy
-}
-
-/** These workspaces' sharing policies, in one query; a workspace that is gone is left out. */
-export async function workspacePolicies(workspaceIds: readonly string[]): Promise<Map<string, WorkspacePolicies>> {
-  if (!workspaceIds.length) return new Map()
-  const rows = await db
-    .select({ id: t.workspaces.id, linkSharing: t.workspaces.linkSharing, approvals: t.workspaces.approvals })
-    .from(t.workspaces)
-    .where(inArray(t.workspaces.id, [...workspaceIds]))
-  return new Map(
-    rows.map((r) => [
-      r.id,
-      {
-        linkSharing: r.linkSharing === 'off' ? 'off' : 'allowed',
-        approvals: r.approvals === 'approvers' ? 'approvers' : 'editors',
-      },
-    ]),
-  )
 }
