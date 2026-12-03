@@ -2732,7 +2732,7 @@ function libraryTokensMissing(canvasId: string, adopted: ComponentDef[]): Design
   const missing = new Map<string, DesignToken>()
   for (const def of adopted) {
     if (!def.source) continue
-    const used = tokensUsedBy(`${def.template}\n${def.css}`, store.getTokens(def.source.canvasId))
+    const used = tokensUsedBy(`${def.template}\n${def.css}`, store.tokensIfLoaded(def.source.canvasId) ?? [])
     for (const token of used) if (!have.has(token.name)) missing.set(token.name, token)
   }
   return [...missing.values()]

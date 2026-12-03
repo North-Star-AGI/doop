@@ -22,6 +22,7 @@ import {
   libraryBlock,
   librariesForCanvas,
   librariesOfWorkspace,
+  openWorkspaceLibraries,
   originOf,
   snapshotAsDef,
   workspaceCanvases,
@@ -248,7 +249,7 @@ store.init(data.canvases)
 if (env.CANVASES_ON_DEMAND) store.loadOnDemand()
 /* reading a canvas's components reaches into its libraries and the canvases its linked
    components come from: read into memory with it */
-store.setContentReach(contentReachOf)
+store.setContentReach(contentReachOf, openWorkspaceLibraries)
 await workspaces.hydrateWorkspaces() // before the first request: canvasRole reads membership
 await folders.hydrateFolders() // and folders and groups
 await hydrateInstanceSettings() // the sign-in policy, read on every signup
@@ -3288,6 +3289,11 @@ app.get('/api/canvases/:id/component-libraries', async (req, res) => {
   const others = (await canvasesFor(req.user!.id))
     .filter((meta) => meta.id !== canvas.id && !sharedIds.has(meta.id))
     .sort((a, b) => b.updatedAt - a.updatedAt)
+  /* every one of them is listed with its components; one that cannot be read just now says so */
+  const unavailable = await store.loadOthers(
+    others.map((meta) => meta.id),
+    { tolerant: true },
+  )
   res.json([
     ...shared.map((library) => ({
       id: library.canvasId,
@@ -3296,7 +3302,7 @@ app.get('/api/canvases/:id/component-libraries', async (req, res) => {
       components: library.components.map((entry) => ({ ...libraryEntry(entry), instances: 0 })),
     })),
     ...others.flatMap((meta) => {
-      const other = store.getCanvas(meta.id)
+      const other = store.canvasIfLoaded(meta.id)
       if (!other) return []
       return [
         {
@@ -3305,7 +3311,11 @@ app.get('/api/canvases/:id/component-libraries', async (req, res) => {
           updatedAt: meta.updatedAt,
           ...(meta.previewFrameId ? { previewFrameId: meta.previewFrameId } : {}),
           ...(meta.shared ? { shared: true } : {}),
-          components: activeComponents(other.components).map((def) => ({ ...importableEntry(def), instances: 0 })),
+          ...(unavailable.has(other.id) ? { unavailable: true } : {}),
+          components: activeComponents(store.componentsIfLoaded(other.id) ?? []).map((def) => ({
+            ...importableEntry(def),
+            instances: 0,
+          })),
         },
       ]
     }),
@@ -3492,6 +3502,14 @@ app.post(
     const canvas = await requireCanvas(req, res, req.params.id, 'edit')
     if (!canvas) return
     const source = String(req.body?.sourceCanvasId ?? '')
+    /* the import reads the other canvas's components and tokens: nothing to import without them */
+    try {
+      await store.loadOthers([source], { tolerant: false })
+    } catch (error) {
+      console.error('[store] could not read the canvas to import from', source, error)
+      res.set('Retry-After', '5')
+      return res.status(503).json({ error: 'that canvas could not be read just now; try again' })
+    }
     const origin = store.getCanvas(source)
     /* a workspace library goes by the canvas, like its fonts: whoever may edit here may use it */
     const shared = librariesForCanvas(canvas).some((library) => library.canvasId === source)

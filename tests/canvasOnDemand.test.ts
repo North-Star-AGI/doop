@@ -7,7 +7,7 @@ import type { Canvas } from '../shared/types.ts'
 
 vi.mock('../server/db/persist.ts', () => ({
   readCanvas: async (id: string): Promise<Canvas | undefined> =>
-    id === 'kept' ? { id, name: 'Kept', createdAt: 1, updatedAt: 1, frames: [] } : undefined,
+    id.startsWith('kept') ? { id, name: 'Kept', createdAt: 1, updatedAt: 1, frames: [] } : undefined,
   canvasWritesPending: () => false,
   forgetRevisionsFiled: () => {},
 }))
@@ -34,4 +34,26 @@ it('throws on a lookup of a canvas nothing opened, and answers none for one with
   expect(await store.loadOthers(['kept', 'missing'], { tolerant: false })).toEqual(new Set())
   expect(store.componentsIfLoaded('kept')).toEqual([])
   expect(store.componentsIfLoaded('missing')).toBeUndefined()
+})
+
+it('asks again on the next open for a library it could not read', async () => {
+  store.loadOnDemand()
+  let unread = new Set(['library'])
+  let asked = 0
+  store.setContentReach(
+    () => [],
+    async () => {
+      asked++
+      return unread
+    },
+  )
+  await store.open('kept-consumer')
+  expect(asked).toBe(1)
+  /* not settled while the library is missing: the next open asks again */
+  unread = new Set()
+  await store.open('kept-consumer')
+  expect(asked).toBe(2)
+  /* settled once read */
+  await store.open('kept-consumer')
+  expect(asked).toBe(2)
 })

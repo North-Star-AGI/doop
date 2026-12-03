@@ -168,6 +168,11 @@ export const COMPONENT_TOOLS: ComponentTool[] = [
     },
     async run({ query, libraries }, { canvas, readableCanvases }) {
       const others = libraries ? await readableCanvases() : []
+      /* their components, read now; a canvas that could not be read is left out */
+      await store.loadOthers(
+        others.map((other) => other.id),
+        { tolerant: true },
+      )
       const wanted = typeof query === 'string' ? query.toLowerCase() : ''
       const matches = (def: ComponentDef) =>
         !wanted || def.name.toLowerCase().includes(wanted) || def.description.toLowerCase().includes(wanted)
@@ -190,7 +195,7 @@ export const COMPONENT_TOOLS: ComponentTool[] = [
           ...(libraries
             ? {
                 libraries: others.flatMap((other) => {
-                  const defs = activeComponents(store.getCanvas(other.id)?.components)
+                  const defs = activeComponents(store.componentsIfLoaded(other.id) ?? [])
                   if (other.id === canvas.id || !defs.length) return []
                   return [
                     {
@@ -845,6 +850,17 @@ export async function runComponentTool(
   if (!tool) return { ok: false, error: `unknown tool ${name}` }
   const inline = inlineDataRefusal(submittedText(input), currentMarkup(input, context), context.surface)
   if (inline) return { ok: false, error: inline }
+  /* the canvas the tool was called on is loaded by its caller, and the one imported from here:
+     nothing to import without it. A tool that reads other canvases' components (a library
+     listing, the canvases using a library) loads them itself, leaving out one it cannot read */
+  if (name === 'import_component' && typeof input.source_canvas_id === 'string') {
+    try {
+      await store.loadOthers([input.source_canvas_id], { tolerant: false })
+    } catch (error) {
+      console.error('[components] a canvas a tool reads could not be read', name, error)
+      return { ok: false, error: 'that canvas could not be read just now; try again in a moment' }
+    }
+  }
   try {
     /* one unit (server/journal.ts): a refusal comes back as this call's error, not as a
        throw out of the operation, so what the tool had changed is undone here. Awaited

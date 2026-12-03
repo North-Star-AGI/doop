@@ -64,7 +64,9 @@ export function isLibrary(canvasId: string): boolean {
 /** The other canvases reading this canvas's components and tokens reaches into
  *  (`store.loadContent` has them in memory with it): the canvases its linked components came
  *  from, and its workspace's libraries. Not the canvases that use it when it is a library: the
- *  few answers that read those load them where they are asked (`workspaceCanvases`). */
+ *  few answers that read those load them where they are asked (`workspaceCanvases`). A library
+ *  is told by its canvas in memory: one that is not is of another workspace, or was read in by
+ *  `openWorkspaceLibraries` before this is asked. */
 export function contentReachOf(canvas: Canvas): Set<string> {
   const reach = new Set<string>()
   for (const def of canvas.components ?? []) if (def.source) reach.add(def.source.canvasId)
@@ -77,11 +79,28 @@ export function contentReachOf(canvas: Canvas): Set<string> {
   return reach
 }
 
-/** Every canvas of a workspace, listed from Postgres: the canvases asked whether they use one
- *  of its libraries (server/componentActions.ts `libraryConsumers`). */
+/** CANVASES_ON_DEMAND: the libraries of the canvas's workspace that left memory, read again
+ *  (store.loadOthers), so `contentReachOf` and `librariesForCanvas` find them. Which workspace
+ *  such a library is in is asked of the canvases' rows, and only when one is not in memory.
+ *  Answers the libraries that could not be read, for the store to ask again next time. */
+export async function openWorkspaceLibraries(canvas: Pick<Canvas, 'workspaceId'>): Promise<ReadonlySet<string>> {
+  if (!canvas.workspaceId) return new Set()
+  const away = [...published.keys()].filter((canvasId) => !store.canvasIfLoaded(canvasId))
+  if (!away.length) return new Set()
+  const inWorkspace = new Set(await workspaceCanvasIds(canvas.workspaceId))
+  return store.loadOthers(
+    away.filter((canvasId) => inWorkspace.has(canvasId)),
+    { tolerant: true },
+  )
+}
+
+/** Every canvas of a workspace, listed from Postgres, with its components in memory: the
+ *  canvases asked whether they use one of its libraries (server/componentActions.ts
+ *  `libraryConsumers`). One that could not be read has no components to show, so it uses nothing. */
 export async function workspaceCanvases(workspaceId: string): Promise<Canvas[]> {
   const ids = await workspaceCanvasIds(workspaceId)
-  return ids.flatMap((id) => store.getCanvas(id) ?? [])
+  const unavailable = await store.loadOthers(ids, { tolerant: true })
+  return ids.flatMap((id) => (unavailable.has(id) ? [] : (store.getCanvas(id) ?? [])))
 }
 
 /** Where a library canvas opens: see `libraryLandingPageId`. Reads frame
@@ -148,11 +167,14 @@ export function librariesOfWorkspace(workspaceId: string): Library[] {
   return libraries(workspaceId, () => true)
 }
 
+/** Over the library canvases in memory: the workspace's are, once its canvas is open (its
+ *  reach, `contentReachOf`) or its canvases are read (`workspaceCanvases`); those of other
+ *  workspaces may not be. */
 function libraries(workspaceId: string | undefined, keep: (source: Canvas) => boolean): Library[] {
   const found: Library[] = []
   for (const [canvasId, components] of published) {
     if (!components.length) continue
-    const source = store.getCanvas(canvasId)
+    const source = store.canvasIfLoaded(canvasId)
     if (!source || source.workspaceId !== workspaceId || !keep(source)) continue
     /* a component its library has deleted is published only as what others are built from
        (see `publication`): it comes along with them, and is not offered on its own */
@@ -421,7 +443,8 @@ function linkedDef(snapshot: LibraryComponent, name: string, by: string): Compon
 function publishedElsewhere(entry: LibraryComponent, ref: string): LibraryComponent | undefined {
   const from = entry.nested?.[ref]
   if (!from) return undefined
-  const source = store.getCanvas(from)
+  /* not in memory: not a library of this workspace (those are, with any canvas of it open) */
+  const source = store.canvasIfLoaded(from)
   if (!source || source.workspaceId !== store.getCanvas(entry.canvasId)?.workspaceId) return undefined
   return publishedSnapshot(from, ref)
 }
@@ -466,7 +489,8 @@ export function adoptFromLibrary(canvasId: string, snapshot: LibraryComponent, b
     const linked = linkedDef(entry, freeLibraryName(entry.name, taken), by)
     /* one its library has deleted comes only as what another is built from: it is deleted
        here too, so it renders inside that component and is not there to be used by itself */
-    const origin = store.getComponents(entry.canvasId).find((candidate) => candidate.id === entry.id)
+    /* a library not in memory (it left the workspace) says nothing about deletion */
+    const origin = store.componentsIfLoaded(entry.canvasId)?.find((candidate) => candidate.id === entry.id)
     const def: ComponentDef = isDeleted(origin)
       ? { ...linked, status: 'deleted', deletedAt: origin?.deletedAt ?? Date.now(), deletedBy: origin?.deletedBy ?? by }
       : linked

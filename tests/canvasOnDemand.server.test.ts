@@ -50,3 +50,46 @@ it('drops an idle canvas, and a route naming it reads it again', async () => {
   /* a canvas that does not exist is still not found */
   expect((await owner.get('/api/canvases/no-such-canvas')).status).toBe(404)
 }, 60_000)
+
+it('reads a dropped library again when a canvas of its workspace opens, and the canvases an import reads', async () => {
+  const workspaceId = ((await (await owner.post('/api/workspaces', { name: 'Team' })).json()) as { id: string }).id
+  const made = async (name: string, inWorkspace: boolean) =>
+    ((await (await owner.post('/api/canvases', { name, ...(inWorkspace ? { workspaceId } : {}) })).json()) as Canvas).id
+  const libraryId = await made('Design system', true)
+  const consumerId = await made('Landing', true)
+  const sourceId = await made('Sketches', false)
+  const component = (canvasId: string, name: string) =>
+    owner.post(`/api/canvases/${canvasId}/components`, { name, html: `<div class="${name}">${name}</div>`, css: '' })
+  expect((await component(libraryId, 'Button')).status).toBe(200)
+  expect((await component(sourceId, 'Card')).status).toBe(200)
+  expect((await owner.post(`/api/canvases/${libraryId}/library/publish`, {})).status).toBe(200)
+  await expect.poll(inMemory, { timeout: 15_000, interval: 250 }).toBe(atBoot)
+
+  /* opening the consumer opens its workspace's library with it */
+  const offered = (await (await owner.get(`/api/canvases/${consumerId}/component-libraries`)).json()) as {
+    id: string
+    library?: boolean
+    components: { name: string }[]
+  }[]
+  expect(offered.find((entry) => entry.library)).toMatchObject({ id: libraryId, components: [{ name: 'Button' }] })
+  /* a frame naming the published component takes it up */
+  const frame = await owner.post(`/api/canvases/${consumerId}/frames`, {
+    name: 'Hero',
+    html: '<!doctype html><html><head></head><body><doop-use component="Button"></doop-use></body></html>',
+  })
+  expect(frame.status).toBe(200)
+  await expect.poll(inMemory, { timeout: 15_000, interval: 250 }).toBe(atBoot)
+
+  /* a copy from a canvas that left memory, and the library asked who uses it */
+  const imported = await owner.post(`/api/canvases/${consumerId}/components/import`, {
+    sourceCanvasId: sourceId,
+    component: 'Card',
+  })
+  expect(imported.status, await imported.clone().text()).toBe(200)
+  await expect.poll(inMemory, { timeout: 15_000, interval: 250 }).toBe(atBoot)
+  const libraries = (await (await owner.get(`/api/workspaces/${workspaceId}/libraries`)).json()) as {
+    id: string
+    usedBy: number
+  }[]
+  expect(libraries).toEqual([expect.objectContaining({ id: libraryId, usedBy: 1 })])
+}, 120_000)

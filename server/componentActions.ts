@@ -352,7 +352,7 @@ function updateAvailable(canvas: Canvas, def: ComponentDef) {
   if (!def.source) return {}
   const origin = def.source.library
     ? originOf(canvas, def)
-    : store.getComponents(def.source.canvasId).find((candidate) => candidate.id === def.source?.componentId)
+    : store.componentsIfLoaded(def.source.canvasId)?.find((candidate) => candidate.id === def.source?.componentId)
   return origin && origin.rev > def.source.rev
     ? { library_update_available: { from_rev: def.source.rev, to_rev: origin.rev, canvas_id: def.source.canvasId } }
     : {}
