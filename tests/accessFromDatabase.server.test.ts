@@ -98,6 +98,18 @@ it('lists a canvas the moment it is made, renamed or deleted', async () => {
   expect(await listed(owner)).not.toContain(made)
 })
 
+it('counts a workspace’s canvases as the database files them', async () => {
+  const workspaceId = (await (await owner.post('/api/workspaces', { name: 'Counted' })).json()).id
+  const canvasCount = async () => (await (await owner.get(`/api/workspaces/${workspaceId}`)).json()).canvasCount
+  expect(await canvasCount()).toBe(0)
+  const filed = (await (await owner.post('/api/canvases', { name: 'Filed by hand' })).json()).id
+  await server.settleWrites()
+
+  await server.sql(`update canvases set workspace_id = '${workspaceId}' where id = '${filed}'`)
+
+  expect(await canvasCount()).toBe(1)
+})
+
 /** Join a canvas's room and stay: resolves on its first full state, with how the socket ends. */
 function stayIn(client: Client, canvas: string): Promise<{ closed: Promise<number> }> {
   return new Promise((resolve, reject) => {

@@ -5,6 +5,7 @@ import { getUserName } from './auth.ts'
 import { getWorkspace, isActive, linkSharingAllowed, personalCanvasHome, planRequired } from './workspaces.ts'
 import { isCommunityCategory, type Canvas, type CommunityItem } from '../shared/types.ts'
 import { withWireComponents } from '../shared/components.ts'
+import { readPublishedCanvases, type PublishedRow } from './canvasRows.ts'
 
 /**
  * The community gallery, mounted at /api/community (behind the session gate
@@ -35,35 +36,53 @@ export function parseListing(body: unknown): { description: string; category: Co
   return { description: clean, category }
 }
 
-async function toItem(canvas: Canvas): Promise<CommunityItem> {
-  /* every real frame, oldest first — the preview modal promises the whole
-     design, and ids plus sizes are cheap enough to ship for all of them */
-  const frames = publishableFrames(canvas)
-    .slice()
-    .sort((a, b) => a.createdAt - b.createdAt)
+/** A listing from the server's copy of its canvas, which is ahead of its rows (a rename, a frame,
+ *  a copy just made); null once it is withdrawn. */
+function heldListing(canvas: Canvas): PublishedRow | null {
+  if (canvas.publishedAt === undefined) return null
   return {
     id: canvas.id,
     name: canvas.name,
+    ...(canvas.ownerId ? { ownerId: canvas.ownerId } : {}),
+    ...(canvas.workspaceId ? { workspaceId: canvas.workspaceId } : {}),
     ...(canvas.description ? { description: canvas.description } : {}),
-    category: canvas.category ?? 'other',
-    authorName: (canvas.ownerId && (await getUserName(canvas.ownerId))) || 'Unknown',
-    publishedAt: canvas.publishedAt ?? canvas.createdAt,
+    ...(canvas.category ? { category: canvas.category } : {}),
+    publishedAt: canvas.publishedAt,
     updatedAt: canvas.updatedAt,
     copyCount: canvas.copyCount ?? 0,
-    frames: frames.map((frame) => ({ id: frame.id, name: frame.name, width: frame.width, height: frame.height })),
+    /* every real frame, oldest first — the preview modal promises the whole
+       design, and ids plus sizes are cheap enough to ship for all of them */
+    frames: publishableFrames(canvas)
+      .slice()
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((frame) => ({ id: frame.id, name: frame.name, width: frame.width, height: frame.height })),
   }
 }
 
-/** Every listing, newest first. Sorting by trend is the client's choice —
- *  the whole gallery is small enough to ship at once. */
+async function toItem(listing: PublishedRow): Promise<CommunityItem> {
+  return {
+    id: listing.id,
+    name: listing.name,
+    ...(listing.description ? { description: listing.description } : {}),
+    category: listing.category ?? 'other',
+    authorName: (listing.ownerId && (await getUserName(listing.ownerId))) || 'Unknown',
+    publishedAt: listing.publishedAt,
+    updatedAt: listing.updatedAt,
+    copyCount: listing.copyCount,
+    frames: listing.frames,
+  }
+}
+
+/** Every listing, newest first: from the canvases' rows, and for a canvas the server holds from
+ *  its copy, which is ahead of them. Sorting by trend is the client's choice — the whole gallery
+ *  is small enough to ship at once. */
 communityRouter.get('/', async (_req, res) => {
-  const items = await Promise.all(
-    store
-      .listPublished()
-      .filter((c) => publishableFrames(c).length && linkSharingAllowed(c.workspaceId))
-      .map(toItem),
-  )
-  res.json(items)
+  const listed = (await readPublishedCanvases()).flatMap((row) => {
+    const held = store.getCanvas(row.id)
+    const listing = held ? heldListing(held) : row
+    return listing?.frames.length && linkSharingAllowed(listing.workspaceId) ? [listing] : []
+  })
+  res.json(await Promise.all(listed.map(toItem)))
 })
 
 /** Copy a listing into the caller's account. The copy keeps the listing's

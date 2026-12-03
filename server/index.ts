@@ -98,6 +98,7 @@ import {
   roomMessageNeeds,
 } from './access.ts'
 import { AccessNotSaved, forgetPeopleAccess } from './accessReads.ts'
+import { firstCanvasOf } from './canvasRows.ts'
 import { isCanvasRole, isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import { auth, initAuth, syncAdmins, getUserName, loginProvidersConfig } from './auth.ts'
 import { getInstanceSettings, hydrateInstanceSettings, loginPolicy } from './instanceSettings.ts'
@@ -448,6 +449,11 @@ function room(canvasId: string): Conn[] {
   return [...conns.values()].filter((c) => c.canvasId === canvasId)
 }
 
+/** The canvases with a room open: what a notice for many canvases goes to. */
+function openRooms(): Set<string> {
+  return new Set([...conns.values()].map((conn) => conn.canvasId))
+}
+
 /** A changed profile photo reaches every room the person is in: their
  *  presence is re-announced with the new face (a join for a known clientId
  *  is an update on the client). */
@@ -530,7 +536,7 @@ async function recheckOpenAccess() {
   const seq = ++rechecks
   for (const conn of conns.values()) conn.recheck = seq
   try {
-    await recheckConnections([...new Set([...conns.values()].map((conn) => conn.canvasId))], seq, { quiet: true })
+    await recheckConnections([...openRooms()], seq, { quiet: true })
   } catch (error) {
     /* a connection an access change paused (`refreshRoomRoles`) is this check's to let through
        since it took its number: one it could not decide rejoins, and its join reads its access,
@@ -606,7 +612,7 @@ workspaces.onCanvasSharingClosed(sharingClosed)
 folders.onAccessChanged((workspaceId) => {
   /* a join still reading its access may be into a canvas of this workspace: it reads again */
   workspaceAccessChanges++
-  void refreshRoomRoles(...new Set([...conns.values()].map((conn) => conn.canvasId)))
+  void refreshRoomRoles(...openRooms())
   userEvents.notifyUsers(workspaces.workspaceMemberIds(workspaceId), { type: 'canvases' })
 })
 
@@ -840,7 +846,7 @@ setInterval(() => {
   }
 }, 5000)
 
-actions.wire(broadcast, agentTouch)
+actions.wire(broadcast, agentTouch, openRooms)
 /* idle streams settle through the canvas write entry: wired here, once, rather than by
    importing it */
 wireCanvasWrites()
@@ -1327,8 +1333,8 @@ app.get(FIRST_CANVAS_PATH, async (req, res) => {
   const landing = new URLSearchParams(connect.slice(1))
   if (method) landing.set(SIGNUP_PARAM, method)
   const query = landing.size ? `?${landing}` : ''
-  const canvas = store.firstCanvasOf(session.user.id)
-  res.redirect(canvas ? `/c/${canvas.id}${query}` : `/${query}`)
+  const canvasId = await firstCanvasOf(session.user.id)
+  res.redirect(canvasId ? `/c/${canvasId}${query}` : `/${query}`)
 })
 
 /* Public: does an account exist for this email? Drives the login page's
@@ -2071,6 +2077,7 @@ const LINK_SHARING_OFF = 'this workspace’s admins have turned off sharing outs
 
 /* Community gallery listing — the owner's call alone, like link access.
    PUT both lists and re-describes; DELETE takes it down. */
+
 app.put('/api/canvases/:id/publish', async (req, res) => {
   const c = await requireCanvas(req, res, req.params.id, 'edit')
   if (!c) return
@@ -2081,7 +2088,9 @@ app.put('/api/canvases/:id/publish', async (req, res) => {
   if (!publishableFrames(c).length) return res.status(400).json({ error: 'add a frame before publishing' })
   const listing = parseListing(req.body)
   if (typeof listing === 'string') return res.status(400).json({ error: listing })
-  const published = store.publishCanvas(c.id, listing)!
+  /* stored before it answers: the gallery lists from the rows */
+  const published = await store.listCanvas(c.id, listing)
+  if (!published) return res.status(404).json({ error: 'canvas not found' })
   res.json({ publishedAt: published.publishedAt, description: published.description, category: published.category })
 })
 
@@ -2090,7 +2099,7 @@ app.delete('/api/canvases/:id/publish', async (req, res) => {
   if (!c) return
   if (!(await ownsCanvas(req.user!.id, c)))
     return res.status(403).json({ error: 'only the owner can unpublish a canvas' })
-  store.unpublishCanvas(c.id)
+  if (!(await store.listCanvas(c.id, null))) return res.status(404).json({ error: 'canvas not found' })
   res.json({ ok: true })
 })
 
@@ -4707,18 +4716,6 @@ server.listen({ port: PORT, host: HOST }, () => {
     },
     Math.min(60_000, Math.max(1_000, env.CANVAS_IDLE_MS / 2)),
   ).unref()
-  /* definitions that lost their markup to an out-of-order write: given it back from their
-     mains, while serving, one canvas at a time */
-  outsideOperation('boot repair: each hollow definition is re-derived from its main by itself', () =>
-    actions.healHollowComponents(),
-  )
-    .then(({ healed, noMain, failed }) => {
-      if (healed + noMain + failed)
-        console.log(
-          `[components] hollow definitions: ${healed} healed from their mains, ${noMain} with no main, ${failed} still hollow`,
-        )
-    })
-    .catch((err) => console.error('[components] healing hollow definitions failed:', err))
   /* comments anchored before element ids: stamped now, while serving, so a
      slow or failing row can never keep the server from coming up */
   if (data.legacyCommentSelectors.size > 0) {

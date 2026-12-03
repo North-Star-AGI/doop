@@ -64,8 +64,6 @@ vi.mock('../server/accessReads.ts', () => {
     readPeopleAccess: async (ids: string[]) => new Map(ids.map((id) => [id, person(id)])),
     readCanvasesAccess: async (ids: string[]) =>
       new Map((await Promise.all(ids.map(async (id) => [id, await canvas(id)] as const))).filter(([, a]) => a)),
-    workspacePolicies: async (ids: string[]) =>
-      new Map(ids.map((id) => [id, { linkSharing: 'allowed', approvals: 'editors' }])),
   }
 })
 

@@ -5,6 +5,7 @@ import type { Canvas } from '../shared/types.ts'
 import type { CanvasRole } from '../shared/canvasRole.ts'
 import { canManageCanvas, canManageFolder, folderAccess, folderRoleFor, mayFileIn } from './access.ts'
 import * as actions from './actions.ts'
+import { countFolderCanvases } from './canvasRows.ts'
 import * as folders from './folders.ts'
 import { afterCommit, checkpoint } from './journal.ts'
 import { store } from './store.ts'
@@ -139,7 +140,7 @@ export function registerFolderTools(server: McpServer, ctx: FolderToolContext): 
       if (!(await canManageFolder(ownerId, folder.id)))
         return err(`this account cannot delete the folder "${folder.name}": ${WHO_MANAGES}`)
       /* emptied first, so nothing in it is ever shown to more people by accident */
-      const canvases = store.countFolderCanvases(folder.id)
+      const canvases = (await countFolderCanvases([folder.id])).get(folder.id) ?? 0
       if (canvases || folders.hasSubfolders(folder.id))
         return err(
           `the folder "${folder.name}" is not empty${canvases ? ` (${canvases} canvas${canvases === 1 ? '' : 'es'})` : ' (it has subfolders)'}: move or delete what is in it first. Nothing was deleted.`,

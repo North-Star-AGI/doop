@@ -2,7 +2,7 @@ import express from 'express'
 import { inArray } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import * as authSchema from './db/auth-schema.ts'
-import { store } from './store.ts'
+import { countFolderCanvases } from './canvasRows.ts'
 import * as folders from './folders.ts'
 import { canManageFolder, folderAccess, folderRoleFor } from './access.ts'
 import { checkpoint } from './journal.ts'
@@ -44,10 +44,11 @@ function cleanName(value: unknown, max: number): string {
 }
 
 /** What a viewer is told of a folder, from their folder access (`folderAccess`, read once for a
- *  whole list); null for one they may not see. */
+ *  whole list) and the canvases in it (`countFolderCanvases`, idem); null for one they may not see. */
 function summaryOf(
   folder: folders.FolderRecord,
   theirs: Awaited<ReturnType<typeof folderAccess>>,
+  canvasCount: number,
 ): FolderSummary | null {
   const role = theirs.role(folder.id)
   if (!role) return null
@@ -60,14 +61,15 @@ function summaryOf(
     access: root?.access ?? 'none',
     role,
     manage: theirs.manages(folder.id),
-    canvasCount: store.countFolderCanvases(folder.id),
+    canvasCount,
     createdAt: folder.createdAt,
     updatedAt: folder.updatedAt,
   }
 }
 
 async function detailOf(folder: folders.FolderRecord, viewerId: string): Promise<FolderDetail | null> {
-  const summary = summaryOf(folder, await folderAccess(viewerId))
+  const [theirs, counts] = await Promise.all([folderAccess(viewerId), countFolderCanvases([folder.id])])
+  const summary = summaryOf(folder, theirs, counts.get(folder.id) ?? 0)
   if (!summary) return null
   const root = folders.rootFolder(folder.id)
   const list = root ? folders.grantsOn(root.id) : []
@@ -146,8 +148,12 @@ function requireGroup(res: express.Response, workspaceId: string, groupId: strin
 folderRouter.get('/:id/folders', async (req, res) => {
   const ws = requireWorkspace(req, res, req.params.id)
   if (!ws) return
-  const theirs = await folderAccess(req.user!.id)
-  const list = folders.foldersIn(ws.id).flatMap((f) => summaryOf(f, theirs) ?? [])
+  const inWorkspace = folders.foldersIn(ws.id)
+  const [theirs, counts] = await Promise.all([
+    folderAccess(req.user!.id),
+    countFolderCanvases(inWorkspace.map((f) => f.id)),
+  ])
+  const list = inWorkspace.flatMap((f) => summaryOf(f, theirs, counts.get(f.id) ?? 0) ?? [])
   res.json({ folders: list })
 })
 
@@ -170,7 +176,7 @@ folderRouter.post('/:id/folders', async (req, res) => {
   const folder = await folders.createFolder(ws.id, name, parentId, req.user!.id)
   /* the new folder is stored before the viewer's access to it is read */
   checkpoint()
-  res.json(summaryOf(folder, await folderAccess(req.user!.id)))
+  res.json(summaryOf(folder, await folderAccess(req.user!.id), 0))
 })
 
 folderRouter.get('/:id/folders/:folderId', async (req, res) => {
@@ -218,7 +224,7 @@ folderRouter.delete('/:id/folders/:folderId', async (req, res) => {
   if (!(await canManageFolder(req.user!.id, folder.id)))
     return res.status(403).json({ error: 'only workspace admins can delete this folder' })
   /* emptied first, so nothing in it is ever shown to more people by accident */
-  if (store.countFolderCanvases(folder.id) || folders.hasSubfolders(folder.id))
+  if ((await countFolderCanvases([folder.id])).get(folder.id) || folders.hasSubfolders(folder.id))
     return res.status(409).json({ error: 'folder_not_empty', message: 'move or delete what is in it first' })
   /* and again as it is deleted: something filed in it meanwhile keeps it */
   if (!(await folders.deleteFolder(folder)))

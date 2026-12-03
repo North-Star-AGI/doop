@@ -197,11 +197,12 @@ class Store {
   /** Store a change of who may open the canvas before memory changes (`accessWrite`: it throws
    *  AccessNotSaved when Postgres did not take it, and nothing changes). Memory then follows the
    *  row, so it is not undone with the operation. Undefined when the canvas went meanwhile; a move
-   *  into a workspace that has stopped sharing closes its link too (`linkClosed`). */
+   *  into a workspace that has stopped sharing closes its link and its gallery listing too (`linkClosed`,
+   *  `unlisted`). */
   private async storeAccess(
     c: Canvas,
     change: persist.CanvasAccessChange,
-  ): Promise<{ linkClosed: boolean } | undefined> {
+  ): Promise<{ linkClosed: boolean; unlisted: boolean } | undefined> {
     const written = await accessWrite(persist.writeCanvasAccess(c.id, change))
     return this.canvases.get(c.id) === c ? written : undefined
   }
@@ -761,23 +762,6 @@ class Store {
     }
   }
 
-  /** The admin index's row for one canvas (a person's dashboard reads its rows from Postgres:
-   *  server/access.ts `listedCanvasesFor`). */
-  private toMeta(c: Canvas) {
-    return {
-      id: c.id,
-      name: c.name,
-      ownerId: c.ownerId,
-      ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}),
-      ...(c.folderId ? { folderId: c.folderId } : {}),
-      createdAt: c.createdAt,
-      updatedAt: c.updatedAt,
-      frameCount: c.frames.length,
-      /* the dashboards render it through the public /i/ image pipeline */
-      previewFrameId: this.previewFrameOf(c),
-    }
-  }
-
   /** The frame to preview a canvas by: the one worked out last time it was
    *  loaded and changed (none when '': nothing on it to show); before that (a
    *  canvas not loaded since previews were stored), the most recently edited frame. */
@@ -831,38 +815,10 @@ class Store {
     return c
   }
 
-  /** The canvas signup made for this user (server/auth.ts): the oldest one
-   *  they own. Undefined once they have deleted it, or for an account that
-   *  predates the signup hook. */
-  firstCanvasOf(userId: string): Canvas | undefined {
-    let first: Canvas | undefined
-    for (const c of this.canvases.values()) {
-      if (c.ownerId === userId && (!first || c.createdAt < first.createdAt)) first = c
-    }
-    return first
-  }
-
-  /** Every canvas on the instance, for the admin index only. Access is the
-   *  caller's problem — the only caller is server/admin.ts, behind isAdmin.
-   *  A deliberately separate method rather than a flag on listCanvases: a
-   *  boolean parameter is the kind of thing that eventually gets passed
-   *  `true` from a route that shouldn't. */
   /** Every canvas, unfiltered and unsummarised, for server-side loops that
    *  apply their own access check per user (Live Activity push-to-start). */
   allCanvases(): Canvas[] {
     return [...this.canvases.values()]
-  }
-
-  listAllCanvases(limit = 200) {
-    const all = [...this.canvases.values()].sort((a, b) => b.updatedAt - a.updatedAt)
-    return {
-      total: all.length,
-      canvases: all.slice(0, limit).map((c) => ({
-        ...this.toMeta(c),
-        linkAccess: c.linkAccess ?? 'none',
-        memberCount: c.memberIds?.length ?? 0,
-      })),
-    }
   }
 
   createCanvas(name: string, ownerId?: string, workspaceId?: string, folderId?: string): Canvas {
@@ -1251,13 +1207,16 @@ class Store {
     requireBoundary('store.setWorkspace')
     /* folders are a workspace's own: a move lands on the top level */
     const change: persist.CanvasAccessChange = { workspaceId: workspaceId ?? null, folderId: null }
-    if (closeSharing) change.linkAccess = 'none'
+    if (closeSharing) {
+      change.linkAccess = 'none'
+      change.unlist = true
+    }
     const written = await this.storeAccess(c, change)
     if (!written) return undefined
     if (workspaceId) c.workspaceId = workspaceId
     else delete c.workspaceId
     delete c.folderId
-    if (closeSharing || written.linkClosed) this.closeSharing(c)
+    if (closeSharing || written.linkClosed || written.unlisted) this.closeSharing(c)
     this.accessChanged(c, true)
     return c
   }
@@ -1273,26 +1232,15 @@ class Store {
       if (!c || (!c.linkAccess && c.publishedAt === undefined)) continue
       requireBoundary('store.closePublicSharing')
       closed.push(id)
-      delete c.linkAccess
-      delete c.publishedAt
-      delete c.description
-      delete c.category
-      /* and written again after any content save still queued, which holds the listing it had */
-      this.saveCanvasLater(c)
+      this.closeSharing(c)
     }
     return closed
   }
 
-  /** A canvas whose share link is closed in the database: memory follows, and it leaves the
-   *  gallery (a content save, undone with its operation). */
+  /** A canvas whose share link and gallery listing are closed in the database: memory follows. */
   private closeSharing(c: Canvas) {
     delete c.linkAccess
-    if (c.publishedAt === undefined) return
-    this.remember(c, ['publishedAt', 'category', 'description'])
-    delete c.publishedAt
-    delete c.description
-    delete c.category
-    this.saveCanvasLater(c)
+    this.unlist(c)
   }
 
   /** File a canvas in a folder of its workspace, or (undefined) on its top
@@ -1306,19 +1254,6 @@ class Store {
     else delete c.folderId
     this.accessChanged(c, false)
     return c
-  }
-
-  /** How many canvases sit directly in a folder. */
-  countFolderCanvases(folderId: string): number {
-    let n = 0
-    for (const c of this.canvases.values()) if (c.folderId === folderId) n++
-    return n
-  }
-
-  countWorkspaceCanvases(workspaceId: string): number {
-    let n = 0
-    for (const c of this.canvases.values()) if (c.workspaceId === workspaceId) n++
-    return n
   }
 
   /** A workspace is gone, and these canvases of it are personal again in the database already
@@ -1336,41 +1271,40 @@ class Store {
 
   /* ---- community gallery ---- */
 
-  /** List (or re-describe) a canvas in the gallery. Keeps the original
-   *  publish date on edits so "newest" stays honest. Not a design edit, so
-   *  updatedAt is left alone. */
-  publishCanvas(id: string, listing: { description: string; category: CommunityCategory }): Canvas | undefined {
+  /** List (or re-describe) a canvas in the gallery, or take it out (null). The gallery lists from
+   *  the rows, so the listing is stored before memory changes, as an access change is
+   *  (`persist.writeCanvasListing` through `accessWrite`: AccessNotSaved when Postgres did not take
+   *  it, and nothing changes); memory then follows the row. Keeps the original publish date on
+   *  edits so "newest" stays honest. Not a design edit, so updatedAt is left alone. */
+  async listCanvas(
+    id: string,
+    listing: { description: string; category: CommunityCategory } | null,
+  ): Promise<Canvas | undefined> {
     const c = this.canvases.get(id)
     if (!c) return undefined
-    requireBoundary('store.publishCanvas')
-    this.remember(c, ['publishedAt', 'category', 'description'])
-    c.publishedAt ??= Date.now()
+    requireBoundary('store.listCanvas')
+    const publishedAt = await accessWrite(
+      persist.writeCanvasListing(
+        id,
+        listing && { description: listing.description || null, category: listing.category },
+      ),
+    )
+    if (this.canvases.get(id) !== c) return undefined
+    if (publishedAt === null || !listing) {
+      this.unlist(c)
+      return c
+    }
+    c.publishedAt = publishedAt
     c.category = listing.category
     if (listing.description) c.description = listing.description
     else delete c.description
-    this.saveCanvasLater(c)
     return c
   }
 
-  unpublishCanvas(id: string): Canvas | undefined {
-    const c = this.canvases.get(id)
-    if (!c) return undefined
-    requireBoundary('store.unpublishCanvas')
-    this.remember(c, ['publishedAt', 'category', 'description'])
+  private unlist(c: Canvas) {
     delete c.publishedAt
     delete c.description
     delete c.category
-    this.saveCanvasLater(c)
-    return c
-  }
-
-  /** Every published canvas, newest listing first. Access is deliberately
-   *  not a question here: publishing is the owner's opt-in, and the gallery
-   *  exposes previews and copies, never the canvas itself. */
-  listPublished(): Canvas[] {
-    return [...this.canvases.values()]
-      .filter((c) => c.publishedAt !== undefined)
-      .sort((a, b) => b.publishedAt! - a.publishedAt!)
   }
 
   /** A gallery copy went out — the trending signal. */

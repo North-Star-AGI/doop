@@ -4,7 +4,6 @@ import express from 'express'
 import { and, eq, inArray, isNotNull, or } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
-import { pendingCanvasRows } from './db/persist.ts'
 import * as t from './db/schema.ts'
 import * as authSchema from './db/auth-schema.ts'
 import { store } from './store.ts'
@@ -16,7 +15,8 @@ import { dropWorkspaceAgents } from './customAgents.ts'
 import { dropWorkspaceSkills } from './skills.ts'
 import { notifyUsers } from './userEvents.ts'
 import * as folders from './folders.ts'
-import { accessWrite } from './accessReads.ts'
+import { accessWrite, workspaceCanvasIds } from './accessReads.ts'
+import { countWorkspaceCanvases } from './canvasRows.ts'
 import { avatarUrl } from '../shared/avatar.ts'
 import { billedSeats, isBillingInterval, isWorkspaceActive, parseSeats } from '../shared/billing.ts'
 import type { BillingInterval, WorkspaceStatus } from '../shared/billing.ts'
@@ -191,7 +191,13 @@ export function planFor(userId: string): 'free' | 'team' {
   return 'free'
 }
 
-function summaryFor(ws: WorkspaceRecord, viewerId: string): WorkspaceSummary {
+/** The summary, with its canvas count read from Postgres. */
+async function summaryFor(ws: WorkspaceRecord, viewerId: string): Promise<WorkspaceSummary> {
+  const counts = await countWorkspaceCanvases([ws.id])
+  return summaryWith(ws, viewerId, counts.get(ws.id) ?? 0)
+}
+
+function summaryWith(ws: WorkspaceRecord, viewerId: string, canvasCount: number): WorkspaceSummary {
   return {
     id: ws.id,
     name: ws.name,
@@ -204,7 +210,7 @@ function summaryFor(ws: WorkspaceRecord, viewerId: string): WorkspaceSummary {
     seats: ws.seats,
     seatsBought: ws.seatsBought,
     memberCount: members.get(ws.id)?.size ?? 0,
-    canvasCount: store.countWorkspaceCanvases(ws.id),
+    canvasCount,
     ...(ws.currentPeriodEnd ? { currentPeriodEnd: ws.currentPeriodEnd } : {}),
     cancelAtPeriodEnd: ws.cancelAtPeriodEnd,
     libraryPublish: ws.libraryPublish,
@@ -240,12 +246,13 @@ export function listAll(): { id: string; name: string; memberCount: number }[] {
     .map((ws) => ({ id: ws.id, name: ws.name, memberCount: members.get(ws.id)?.size ?? 0 }))
 }
 
-function listFor(userId: string): WorkspaceSummary[] {
-  return workspaceIdsFor(userId)
+async function listFor(userId: string): Promise<WorkspaceSummary[]> {
+  const list = workspaceIdsFor(userId)
     .map((id) => records.get(id))
     .filter((ws): ws is WorkspaceRecord => !!ws)
     .sort((a, b) => a.createdAt - b.createdAt)
-    .map((ws) => summaryFor(ws, userId))
+  const counts = await countWorkspaceCanvases(list.map((ws) => ws.id))
+  return list.map((ws) => summaryWith(ws, userId, counts.get(ws.id) ?? 0))
 }
 
 /* ---- writes ---- */
@@ -338,7 +345,9 @@ async function setLinkSharing(id: string, policy: LinkSharingPolicy): Promise<st
   if (!ws) return []
   /* access reads the policy from the database: it is stored before anything answers, and when
      sharing stops, so is every canvas of it the database holds shared or listed (one opened there
-     by hand included), in the same transaction, so allowing sharing again re-opens nothing by itself */
+     by hand included), in the same transaction, so allowing sharing again re-opens nothing by itself.
+     A listing waits for this policy (`persist.writeCanvasListing` reads it under a share lock) and no
+     content save writes one, so nothing queued can list a canvas here again */
   const updatedAt = Date.now()
   const stored = await accessWrite(
     db.transaction(async (tx) => {
@@ -353,16 +362,9 @@ async function setLinkSharing(id: string, policy: LinkSharingPolicy): Promise<st
   ws.linkSharing = policy
   ws.updatedAt = updatedAt
   if (policy === 'allowed') return []
-  /* a listing published just before is refused from here on, but its row write may still be on its
-     way (a content save): once every canvas save queued so far has landed, what it listed goes too */
-  await pendingCanvasRows()
-  const late = await accessWrite(
-    db.update(t.canvases).set(PRIVATE).where(sharedOrListedIn(id)).returning({ id: t.canvases.id }),
-  )
   /* the server's copies of every canvas of it follow, a row made private by hand included */
-  const inWorkspace = await db.select({ id: t.canvases.id }).from(t.canvases).where(eq(t.canvases.workspaceId, id))
-  const held = store.closePublicSharing(inWorkspace.map((row) => row.id))
-  const closed = [...new Set([...[...stored, ...late].map((row) => row.id), ...held])]
+  const held = store.closePublicSharing(await workspaceCanvasIds(id))
+  const closed = [...new Set([...stored.map((row) => row.id), ...held])]
   afterCommit(() =>
     closed.forEach((canvasId) => {
       sharingClosed(canvasId)
@@ -776,7 +778,7 @@ async function detailFor(ws: WorkspaceRecord, viewerId: string): Promise<Workspa
   const admin = hasRole(ws.id, viewerId, 'admin')
   const [memberList, invites] = await Promise.all([listMembers(ws.id), admin ? listInvites(ws.id) : []])
   return {
-    ...summaryFor(ws, viewerId),
+    ...(await summaryFor(ws, viewerId)),
     members: memberList,
     invites,
     billing: { enabled: billing.billingEnabled(), portal: !!ws.stripeCustomerId },
@@ -818,15 +820,15 @@ export function requireWorkspace(
   return ws
 }
 
-workspacesRouter.get('/', (req, res) => {
-  res.json({ workspaces: listFor(req.user!.id), billing: { enabled: billing.billingEnabled() } })
+workspacesRouter.get('/', async (req, res) => {
+  res.json({ workspaces: await listFor(req.user!.id), billing: { enabled: billing.billingEnabled() } })
 })
 
 workspacesRouter.post('/', async (req, res) => {
   const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : ''
   if (!name) return res.status(400).json({ error: 'name required' })
   const ws = await createWorkspace(name, req.user!.id)
-  res.json(summaryFor(ws, req.user!.id))
+  res.json(await summaryFor(ws, req.user!.id))
 })
 
 workspacesRouter.get('/:id', async (req, res) => {
@@ -873,7 +875,7 @@ workspacesRouter.patch('/:id', async (req, res) => {
   }
   if (personalCanvases !== undefined && personalCanvases !== ws.personalCanvases)
     setPersonalCanvases(ws.id, personalCanvases)
-  res.json(summaryFor(ws, req.user!.id))
+  res.json(await summaryFor(ws, req.user!.id))
 })
 
 workspacesRouter.delete('/:id', async (req, res) => {
@@ -1037,7 +1039,7 @@ workspacesRouter.put('/:id/billing/seats', async (req, res) => {
   } catch {
     return res.status(502).json({ error: 'Stripe did not take the seat change — nothing was changed, try again' })
   }
-  res.json(summaryFor(ws, req.user!.id))
+  res.json(await summaryFor(ws, req.user!.id))
 })
 
 workspacesRouter.post('/:id/billing/portal', async (req, res) => {
@@ -1058,7 +1060,7 @@ workspacesRouter.post('/:id/billing/portal', async (req, res) => {
 workspacesRouter.post('/:id/billing/sync', async (req, res) => {
   const ws = requireWorkspace(req, res, req.params.id, 'admin')
   if (!ws) return
-  if (!billing.billingEnabled()) return res.json(summaryFor(ws, req.user!.id))
+  if (!billing.billingEnabled()) return res.json(await summaryFor(ws, req.user!.id))
   const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined
   try {
     const patch = await billing.fetchSubscription(ws, sessionId)
@@ -1066,7 +1068,7 @@ workspacesRouter.post('/:id/billing/sync', async (req, res) => {
       const result = await applySubscription(ws.id, patch)
       if (result?.applied && isActive(ws)) await acceptPendingInvitesFor(ws)
     }
-    res.json(summaryFor(ws, req.user!.id))
+    res.json(await summaryFor(ws, req.user!.id))
   } catch (err) {
     console.error('[billing] sync failed', err)
     res.status(502).json({ error: 'could not read the subscription from Stripe' })

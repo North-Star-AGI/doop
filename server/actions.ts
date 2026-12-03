@@ -5,26 +5,16 @@ import { indexOfAscii, lastIndexOfAscii } from '../shared/asciiSearch.ts'
 import { env } from './env.ts'
 import * as propagation from './propagation.ts'
 import { runOperation, WorkBudgetError } from './workBudget.ts'
-import {
-  afterCommit,
-  atomic,
-  checkpoint,
-  detached,
-  inTransaction,
-  postCommit,
-  recordUndo,
-  transaction,
-} from './journal.ts'
+import { afterCommit, atomic, checkpoint, detached, inTransaction, postCommit, recordUndo } from './journal.ts'
 import {
   dedupeIssues,
   prepareChunk,
   prepareFrameHtml,
   referencesComponent,
   bumpRevision,
-  rederiveFromMains,
   refuseUnclosedUses,
 } from './components.ts'
-import { isDeleted, isHollow, wireComponent, type ComponentDef, type ComponentIssue } from '../shared/components.ts'
+import { isDeleted, wireComponent, type ComponentDef, type ComponentIssue } from '../shared/components.ts'
 import { MAX_DECISION_CHARS } from '../shared/designDecisions.ts'
 import { MAX_PAGES, PageLimitError, store } from './store.ts'
 import * as persist from './db/persist.ts'
@@ -125,13 +115,16 @@ type AgentTouch = (
 ) => void
 
 let send: Broadcast = () => {}
+/* the canvases with a room open (server/index.ts): a notice for many canvases goes to those only */
+let openRooms: () => Iterable<string> = () => []
 /* presence is a heartbeat, not a write: it is never queued, so a tool call that takes long
    shows its agent alive from its first moment */
 let agentTouch: AgentTouch = () => {}
 
-export function wire(b: Broadcast, t: AgentTouch) {
+export function wire(b: Broadcast, t: AgentTouch, rooms: () => Iterable<string> = () => []) {
   send = b
   agentTouch = t
+  openRooms = rooms
 }
 
 /* ------------------------------------------------------------------ */
@@ -2776,12 +2769,15 @@ export function broadcastComponent(canvasId: string, component: ComponentDef, ac
   broadcast(canvasId, { type: 'component', id: component.id, component: wireComponent(component), actor })
 }
 
-/** A library published or withdrew something: every canvas of its workspace hears,
- *  the library canvas included (its own panel shows what is still unpublished). */
+/** A library published or withdrew something: every open canvas of its workspace hears,
+ *  the library canvas included (its own panel shows what is still unpublished). A canvas
+ *  nobody has open reads its libraries when it is opened. */
 export function broadcastLibrary(library: Pick<Canvas, 'id' | 'workspaceId'>, actor: Actor) {
-  for (const canvas of store.allCanvases()) {
-    if (canvas.id === library.id || (library.workspaceId && canvas.workspaceId === library.workspaceId))
-      broadcast(canvas.id, { type: 'library', actor })
+  for (const canvasId of openRooms()) {
+    const hears =
+      canvasId === library.id ||
+      (!!library.workspaceId && store.getCanvas(canvasId)?.workspaceId === library.workspaceId)
+    if (hears) broadcast(canvasId, { type: 'library', actor })
   }
 }
 
@@ -2792,11 +2788,13 @@ export function announceTeam(canvasId: string) {
   if (canvas) broadcast(canvas.id, { type: 'team', team: teamOfCanvas(canvas) })
 }
 
-/** A workspace's (or a person's own) custom agents changed: every canvas
+/** A workspace's (or a person's own) custom agents changed: every open canvas
  *  that takes its agents from there gets the new list, so its mention picker
  *  and its automation steps offer what the team now has. */
 export function broadcastCustomAgents(scope: { workspaceId: string } | { ownerId: string }) {
-  for (const canvas of store.allCanvases()) {
+  for (const canvasId of openRooms()) {
+    const canvas = store.getCanvas(canvasId)
+    if (!canvas) continue
     const hears =
       'workspaceId' in scope
         ? canvas.workspaceId === scope.workspaceId
@@ -2944,73 +2942,6 @@ propagation.registerFrameTask('propagate', {
   frame: propagateIntoFrame,
   drained: propagationDrained,
 })
-
-/**
- * Give hollow definitions their markup back from their mains, as the next write of each main
- * would: rows that lost it when an older write landed last, before writes to a component row
- * were queued (2026-11-11). One canvas at a time, after boot; nothing to do once every
- * definition is whole. Instances need no update (they were rendered from what the main
- * holds), and the main's frame is written only when the pass marked it up (part keys), as an
- * annotation that leaves sign-off standing.
- */
-export async function healHollowComponents(): Promise<{
-  healed: number
-  noMain: number
-  failed: number
-}> {
-  const counts = { healed: 0, noMain: 0, failed: 0 }
-  const hollowOn = (canvas: Canvas) =>
-    (canvas.components ?? []).filter((def) => isHollow(def) && !isDeleted(def) && !def.source?.library)
-  for (const listed of store.allCanvases()) {
-    const waiting = hollowOn(listed).length
-    if (!waiting) continue
-    try {
-      await store.withCanvas(listed.id, async (canvas) => {
-        if (canvas) healCanvas(canvas, counts)
-      })
-    } catch (err) {
-      /* this canvas could not be read: the rest still get theirs, and the next boot tries again */
-      counts.failed += waiting
-      console.error(`[components] healing hollow definitions on ${listed.id}: the canvas did not load`, err)
-    }
-  }
-  return counts
-}
-
-function healCanvas(canvas: Canvas, counts: { healed: number; noMain: number; failed: number }) {
-  const byFrame = new Map<Frame, Set<string>>()
-  for (const def of canvas.components ?? []) {
-    if (!isHollow(def) || isDeleted(def) || def.source?.library) continue
-    const main = canvas.frames.find((frame) => frame.html.includes(`${DOOP_ATTR.component}="${def.id}"`))
-    if (!main) {
-      counts.noMain++
-      continue
-    }
-    byFrame.set(main, (byFrame.get(main) ?? new Set()).add(def.id))
-  }
-  for (const [frame, ids] of byFrame) {
-    try {
-      transaction(() => healFromMain(canvas, frame, ids))
-    } catch (err) {
-      console.error(`[components] healing ${[...ids].join(', ')} from frame ${frame.id} failed:`, err)
-    }
-    for (const id of ids) {
-      if (isHollow(store.getComponents(canvas.id).find((def) => def.id === id))) counts.failed++
-      else counts.healed++
-    }
-  }
-}
-
-/** The definitions only: the frame is written just where a main needed part keys, as an
- *  annotation, since nothing in it looks different. */
-function healFromMain(canvas: Canvas, frame: Frame, ids: ReadonlySet<string>) {
-  const actor = resolveActor({ name: frame.updatedBy, kind: 'user' })
-  const { html, saved } = rederiveFromMains(canvas, frame.id, ids, actor.name)
-  for (const def of saved) broadcastComponent(canvas.id, def, actor)
-  if (html === frame.html) return
-  const next = store.updateFrame(frame.id, { html }, frame.updatedBy, { annotation: true })
-  if (next) broadcast(canvas.id, { type: 'frame:updated', frame: next, actor })
-}
 
 export function appendFrameHtml(
   frameId: string,

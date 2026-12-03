@@ -137,16 +137,13 @@ function atRest(canvasId: string, html: string, defs = componentsOf?.(canvasId),
   }
 }
 
-/** every mutable canvas column but the access ones, so insert and upsert can't drift apart */
+/** every mutable canvas column but the access and listing ones, so insert and upsert can't drift apart */
 function canvasColumns(c: Canvas) {
   return {
     name: c.name,
     pages: c.pages ?? null,
     guides: c.guides?.length ? c.guides : null,
     tokenThemes: c.tokenThemes?.length ? c.tokenThemes : null,
-    publishedAt: c.publishedAt ?? null,
-    description: c.description ?? null,
-    category: c.category ?? null,
     copyCount: c.copyCount ?? 0,
     thumbnailFrameId: c.thumbnailFrameId ?? null,
     previewFrameId: c.previewFrameId ?? null,
@@ -166,9 +163,25 @@ function accessColumns(c: Canvas) {
   }
 }
 
+/** Its Community listing: written when the row is made and when the listing changes
+ *  (`writeCanvasListing`, `writeCanvasAccess`), never by a content save, like the access columns. */
+function listingColumns(c: Canvas) {
+  return {
+    publishedAt: c.publishedAt ?? null,
+    description: c.description ?? null,
+    category: c.category ?? null,
+  }
+}
+
 /** A canvas's row as it is first made: every column. */
 function insertColumns(c: Canvas) {
-  return { id: c.id, ...canvasColumns(c), ...accessColumns(c), createdAt: c.createdAt }
+  return {
+    id: c.id,
+    ...canvasColumns(c),
+    ...listingColumns(c),
+    ...accessColumns(c),
+    createdAt: c.createdAt,
+  }
 }
 
 /** The canvas's content columns; its row is made with every column the first time. */
@@ -188,6 +201,8 @@ export interface CanvasAccessChange {
   linkAccess?: LinkAccess
   workspaceId?: string | null
   folderId?: string | null
+  /** take it out of the Community gallery too */
+  unlist?: true
 }
 
 /** Write a change of the canvas's access (its owner, share link, workspace or folder) now, and
@@ -197,11 +212,11 @@ export interface CanvasAccessChange {
  *  The workspace the canvas ends up in is read under a share lock, so a change of its link-sharing
  *  policy (server/workspaces.ts) waits for this write or this one for it: a link is never opened in
  *  a workspace that has stopped sharing (that fails), and a canvas moved into one loses its open
- *  link in the same write (`linkClosed`). */
+ *  link (`linkClosed`) and its gallery listing (`unlisted`) in the same write. */
 export async function writeCanvasAccess(
   canvasId: string,
   change: CanvasAccessChange,
-): Promise<{ linkClosed: boolean }> {
+): Promise<{ linkClosed: boolean; unlisted: boolean }> {
   return db.transaction(async (tx) => {
     /* rows are locked workspace, folder, canvas: the order a workspace's sharing policy takes
        its row and its canvases' in (server/workspaces.ts `setLinkSharing`), so the two never
@@ -238,7 +253,7 @@ export async function writeCanvasAccess(
     /* moved between the two reads: the policy read above is another workspace's */
     if (change.workspaceId === undefined && row.workspaceId !== filed.workspaceId)
       throw new Error(`canvas ${canvasId} changed workspace while its access was written`)
-    const { linkAccess, ...rest } = change
+    const { linkAccess, unlist, ...rest } = change
     const stored = linkAccess !== undefined ? (storedLinkAccess(linkAccess) ?? null) : row.linkAccess
     const closed = workspace?.linkSharing === 'off'
     if (closed && linkAccess !== undefined && stored) throw new Error(`workspace ${workspaceId} does not share links`)
@@ -246,9 +261,10 @@ export async function writeCanvasAccess(
     const set = {
       ...rest,
       ...(linkAccess !== undefined || linkClosed ? { linkAccess: linkClosed ? null : stored } : {}),
+      ...(unlist || closed ? { publishedAt: null, description: null, category: null } : {}),
     }
     await tx.update(t.canvases).set(set).where(eq(t.canvases.id, canvasId))
-    return { linkClosed }
+    return { linkClosed, unlisted: !!unlist || closed }
   })
 }
 
@@ -268,6 +284,48 @@ export async function claimCanvasRow(canvasId: string, ownerId: string): Promise
 export function insertCanvas(c: Canvas): Promise<unknown> {
   const row = insertColumns(c)
   return awaited(inRowOrder(t.canvases, c.id, c.id, () => db.insert(t.canvases).values(row)))
+}
+
+/** List a canvas in the Community gallery or describe it again (keeping its first listing date),
+ *  or take it out (null), now: the listing columns only, awaited by the store before memory
+ *  changes (server/accessReads.ts `accessWrite`). Returns when it was first listed. A canvas with
+ *  no row fails. A listing in a workspace that has stopped sharing beyond the team fails too: the
+ *  workspace's policy is read under a share lock taken before the canvas's row lock, the order
+ *  closing a workspace's sharing takes them in (server/workspaces.ts `setLinkSharing`), so the two
+ *  wait for each other rather than deadlock; a canvas moved meanwhile fails. */
+export async function writeCanvasListing(
+  canvasId: string,
+  listing: { description: string | null; category: string } | null,
+): Promise<number | null> {
+  return db.transaction(async (tx) => {
+    const [filed] = await tx
+      .select({ workspaceId: t.canvases.workspaceId })
+      .from(t.canvases)
+      .where(eq(t.canvases.id, canvasId))
+    if (!filed) throw new Error(`canvas ${canvasId} has no row`)
+    if (listing && filed.workspaceId) {
+      const [workspace] = await tx
+        .select({ linkSharing: t.workspaces.linkSharing })
+        .from(t.workspaces)
+        .where(eq(t.workspaces.id, filed.workspaceId))
+        .for('share')
+      if (workspace?.linkSharing === 'off')
+        throw new Error(`workspace ${filed.workspaceId} does not share beyond the team`)
+    }
+    const [row] = await tx
+      .select({ workspaceId: t.canvases.workspaceId, publishedAt: t.canvases.publishedAt })
+      .from(t.canvases)
+      .where(eq(t.canvases.id, canvasId))
+      .for('update')
+    if (!row) throw new Error(`canvas ${canvasId} has no row`)
+    if (listing && row.workspaceId !== filed.workspaceId) throw new Error(`canvas ${canvasId} moved while listed`)
+    const publishedAt = listing ? (row.publishedAt ?? Date.now()) : null
+    await tx
+      .update(t.canvases)
+      .set({ publishedAt, description: listing?.description ?? null, category: listing?.category ?? null })
+      .where(eq(t.canvases.id, canvasId))
+    return publishedAt
+  })
 }
 
 /** Delete a canvas's row and its invites now, after the row's queued saves: what deleting a canvas
@@ -663,12 +721,6 @@ async function writeRow(table: string, id: string, canvasId: string | undefined,
       await pause(wait)
     }
   }
-}
-
-/** Settles once every canvas row write queued so far has, its retries included. */
-export function pendingCanvasRows(): Promise<unknown> {
-  const prefix = `${getTableName(t.canvases)}\0`
-  return Promise.allSettled([...rowWrites].filter(([key]) => key.startsWith(prefix)).map(([, q]) => q.write))
 }
 
 /** Settles once every row write queued so far for this canvas (in `table`, or any) has, its
