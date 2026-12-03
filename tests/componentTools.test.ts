@@ -97,7 +97,7 @@ async function framed(canvasId: string, body: string, name = 'Screen') {
 }
 
 beforeEach(async () => {
-  for (const c of store.allCanvases()) store.canvases.delete(c.id)
+  for (const c of [...store.canvases.values()]) store.canvases.delete(c.id)
   const server = buildMcpServer('Owner', OWNER)
   client = new Client({ name: 'components-test', version: '1.0.0' })
   const [a, b] = InMemoryTransport.createLinkedPair()

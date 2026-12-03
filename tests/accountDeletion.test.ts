@@ -50,7 +50,7 @@ import { disconnectAgent as disconnectSlack } from '../server/slack/jobs.ts'
 import { disconnectAgent as disconnectLinear } from '../server/linear/jobs.ts'
 
 beforeEach(() => {
-  for (const canvas of store.allCanvases()) store.deleteCanvas(canvas.id)
+  for (const canvas of [...store.canvases.values()]) store.deleteCanvas(canvas.id)
   rig.onlyTheirs = []
   rig.invitedTo = []
   rig.workspaces.clear()

@@ -67,7 +67,7 @@ beforeEach(() => {
   /* a test hears only the canvases it makes. An earlier test's canvas can still be talking:
      an agent's frame plays back as a reveal for seconds after it is made (actions.ts ticks
      every 80 ms), so on a slow run a tick lands inside a later test's window */
-  const earlier = new Set(store.allCanvases().map((canvas) => canvas.id))
+  const earlier = new Set([...store.canvases.values()].map((canvas) => canvas.id))
   actions.wire(
     (room, message) => void (earlier.has(room) || sent.push(message)),
     () => {},

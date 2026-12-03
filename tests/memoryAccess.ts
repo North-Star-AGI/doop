@@ -30,7 +30,7 @@ async function person(userId: string): Promise<PersonAccess> {
   const { store } = await import('../server/store.ts')
   /* the workspaces they are in: as the module lists them, or as a mock answers for its canvases */
   const candidates = new Set(tried(() => workspaces.workspaceIdsFor(userId), [] as string[]))
-  for (const canvas of store.allCanvases())
+  for (const canvas of store.canvases.values())
     if (canvas.workspaceId && tried(() => workspaces.isWorkspaceMember(canvas.workspaceId!, userId), false))
       candidates.add(canvas.workspaceId)
   const roles = new Map<string, WorkspaceRole>()
@@ -94,10 +94,7 @@ export async function readCanvasesAccess(canvasIds: readonly string[]): Promise<
 /* every canvas the store holds with an owner, newest change first: the caller decides each one */
 export async function readCanvasesReaching(): Promise<ListedCanvas[]> {
   const { store } = await import('../server/store.ts')
-  const held = store
-    .allCanvases()
-    .filter((c) => c.ownerId)
-    .sort((a, b) => b.updatedAt - a.updatedAt)
+  const held = [...store.canvases.values()].filter((c) => c.ownerId).sort((a, b) => b.updatedAt - a.updatedAt)
   return Promise.all(
     held.map(async (c) => ({
       access: (await canvas(c.id))!,
@@ -110,18 +107,12 @@ export async function readCanvasesReaching(): Promise<ListedCanvas[]> {
 
 export async function canvasIdsOpenToEdit(): Promise<string[]> {
   const { store } = await import('../server/store.ts')
-  return store
-    .allCanvases()
-    .filter((c) => c.linkAccess === 'edit' || !c.ownerId)
-    .map((c) => c.id)
+  return [...store.canvases.values()].filter((c) => c.linkAccess === 'edit' || !c.ownerId).map((c) => c.id)
 }
 
 export async function workspaceCanvasIds(workspaceId: string): Promise<string[]> {
   const { store } = await import('../server/store.ts')
-  return store
-    .allCanvases()
-    .filter((canvas) => canvas.workspaceId === workspaceId)
-    .map((canvas) => canvas.id)
+  return [...store.canvases.values()].filter((c) => c.workspaceId === workspaceId).map((c) => c.id)
 }
 
 export async function accessWrite<T>(write: PromiseLike<T>): Promise<T> {

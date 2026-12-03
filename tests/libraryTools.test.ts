@@ -87,7 +87,7 @@ async function card(canvasId: string) {
 beforeEach(async () => {
   policy.adminsOnly = false
   policy.admin = ''
-  for (const c of store.allCanvases()) {
+  for (const c of [...store.canvases.values()]) {
     unpublishLibrary(c.id)
     store.canvases.delete(c.id)
   }

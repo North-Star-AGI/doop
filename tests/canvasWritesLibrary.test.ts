@@ -86,7 +86,7 @@ async function workspaceCanvas(name: string) {
 }
 
 beforeEach(async () => {
-  for (const canvas of store.allCanvases()) {
+  for (const canvas of [...store.canvases.values()]) {
     unpublishLibrary(canvas.id)
     store.canvases.delete(canvas.id)
   }

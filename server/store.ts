@@ -818,12 +818,6 @@ class Store {
     return c
   }
 
-  /** Every canvas, unfiltered and unsummarised, for server-side loops that
-   *  apply their own access check per user (Live Activity push-to-start). */
-  allCanvases(): Canvas[] {
-    return [...this.canvases.values()]
-  }
-
   createCanvas(name: string, ownerId?: string, workspaceId?: string, folderId?: string): Canvas {
     const now = Date.now()
     const canvas: Canvas = { id: nanoid(10), name, ownerId, createdAt: now, updatedAt: now, frames: [] }
