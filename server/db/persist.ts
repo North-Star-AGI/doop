@@ -2276,8 +2276,6 @@ export interface Hydrated {
   /** comment id -> the positional CSS path an element comment was anchored
    *  by before element ids; `backfillElementIds` turns each into a stamp */
   legacyCommentSelectors: Map<string, string>
-  decisions: Map<string, DesignDecision[]>
-  proposals: Map<string, MemoryProposal[]>
 }
 
 const LOG_CAP = 100
@@ -2286,15 +2284,10 @@ const LOG_CAP = 100
 const { legacyHistory: _legacyHistory, ...componentColumns } = getTableColumns(t.components)
 
 export async function hydrate(): Promise<Hydrated> {
-  const [canvases, legacyCommentSelectors, decisionRows, proposalRows] = await Promise.all([
-    readCanvases(),
-    bootComments(),
-    db.select().from(t.decisions).orderBy(desc(t.decisions.at)),
-    db.select().from(t.memoryProposals).orderBy(desc(t.memoryProposals.at)),
-  ])
+  const [canvases, legacyCommentSelectors] = await Promise.all([readCanvases(), bootComments()])
   /* earlier revisions are read per canvas when something needs them (store.loadRevisions) */
   revisionsFiled.clear()
-  return { canvases, legacyCommentSelectors, ...logsFromRows(decisionRows, proposalRows) }
+  return { canvases, legacyCommentSelectors }
 }
 
 /** One canvas as boot reads every canvas (`hydrate`): its row, its frames without their HTML,
@@ -2466,16 +2459,28 @@ async function readCanvases(canvasId?: string): Promise<Canvas[]> {
   return canvases
 }
 
-/** The newest `LOG_CAP` decisions and proposals of each canvas, as boot reads them. */
-function logsFromRows(
-  decisionRows: (typeof t.decisions.$inferSelect)[],
-  proposalRows: (typeof t.memoryProposals.$inferSelect)[],
-): Pick<Hydrated, 'decisions' | 'proposals'> {
-  const decisions = new Map<string, DesignDecision[]>()
-  for (const row of decisionRows) {
-    const list = decisions.get(row.canvasId) ?? []
-    if (list.length >= LOG_CAP) continue
-    list.push({
+/** A canvas's newest `LOG_CAP` decisions and proposals, newest first, after the writes still on
+ *  their way to the table: read when the canvas opens (actions.ts `memoryLogsGate`). */
+export async function readMemoryLogs(
+  canvasId: string,
+): Promise<{ decisions: DesignDecision[]; proposals: MemoryProposal[] }> {
+  await Promise.all([pendingRowWrites(canvasId, t.decisions), pendingRowWrites(canvasId, t.memoryProposals)])
+  const [decisionRows, proposalRows] = await Promise.all([
+    db
+      .select()
+      .from(t.decisions)
+      .where(eq(t.decisions.canvasId, canvasId))
+      .orderBy(desc(t.decisions.at))
+      .limit(LOG_CAP),
+    db
+      .select()
+      .from(t.memoryProposals)
+      .where(eq(t.memoryProposals.canvasId, canvasId))
+      .orderBy(desc(t.memoryProposals.at))
+      .limit(LOG_CAP),
+  ])
+  return {
+    decisions: decisionRows.map((row) => ({
       id: row.id,
       text: row.text,
       ...(row.summary != null ? { summary: row.summary } : {}),
@@ -2485,15 +2490,8 @@ function logsFromRows(
       ...(row.agentName != null ? { agentName: row.agentName } : {}),
       at: row.at,
       ...(row.distilledAt != null ? { distilledAt: row.distilledAt } : {}),
-    })
-    decisions.set(row.canvasId, list)
-  }
-
-  const proposals = new Map<string, MemoryProposal[]>()
-  for (const row of proposalRows) {
-    const list = proposals.get(row.canvasId) ?? []
-    if (list.length >= LOG_CAP) continue
-    list.push({
+    })),
+    proposals: proposalRows.map((row) => ({
       id: row.id,
       guideName: row.guideName,
       ...(row.guideTitle != null ? { guideTitle: row.guideTitle } : {}),
@@ -2504,10 +2502,43 @@ function logsFromRows(
       status: row.status as MemoryProposal['status'],
       ...(row.resolvedBy != null ? { resolvedBy: row.resolvedBy } : {}),
       ...(row.resolvedAt != null ? { resolvedAt: row.resolvedAt } : {}),
-    })
-    proposals.set(row.canvasId, list)
+    })),
   }
-  return { decisions, proposals }
+}
+
+/** Is a decision or proposal write of the canvas on its way, or given up (memory holds what the
+ *  row lacks)? The ids given up, to save again from memory. */
+export function memoryLogWrites(canvasId: string): {
+  pending: boolean
+  lost: { decisions: string[]; proposals: string[] }
+} {
+  const prefixes = [`${getTableName(t.decisions)}\0`, `${getTableName(t.memoryProposals)}\0`]
+  const ofLogs = (key: string) => prefixes.some((prefix) => key.startsWith(prefix))
+  let pending = false
+  for (const [key, queued] of rowWrites) if (queued.canvasId === canvasId && ofLogs(key)) pending = true
+  const lost = { decisions: [] as string[], proposals: [] as string[] }
+  for (const [key, lostOf] of rowsUnfiled) {
+    if (lostOf !== canvasId || !ofLogs(key)) continue
+    pending = true
+    const [table, id = ''] = key.split('\0')
+    if (table === getTableName(t.decisions)) lost.decisions.push(id)
+    else lost.proposals.push(id)
+  }
+  return { pending, lost }
+}
+
+/** How many style guides each of these canvases has, from the table: for a list whose canvases
+ *  are not all in memory (a canvas leaves memory only once its writes have landed). */
+export async function guidelineCounts(canvasIds: readonly string[]): Promise<Map<string, number>> {
+  const counts = new Map<string, number>()
+  if (!canvasIds.length) return counts
+  const rows = await db
+    .select({ canvasId: t.guidelines.canvasId, n: sql<number>`count(*)::int` })
+    .from(t.guidelines)
+    .where(inArray(t.guidelines.canvasId, [...canvasIds]))
+    .groupBy(t.guidelines.canvasId)
+  for (const row of rows) counts.set(row.canvasId, Number(row.n))
+  return counts
 }
 
 /** One-time import of the pre-DB data/store.json so existing canvases survive. */

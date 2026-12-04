@@ -328,11 +328,11 @@ it('stops queued design work when its workflow is deleted after its canvas was l
   /* the card waits (no desktop to run it) while the canvas is opened, then left alone */
   await actions.tasks(canvas.id)
   await persist.flush((id) => store.getFrame(id))
-  actions.tasksKeeper.evict(() => true)
+  actions.logsKeeper.evict(() => true)
   expect(actions.tasksInMemory()).toBe(0)
   /* nothing loads them by hand: a read from outside the module reads them back itself */
   expect((await actions.tasks(canvas.id)).some((t) => t.id === taskId)).toBe(true)
-  actions.tasksKeeper.evict(() => true)
+  actions.logsKeeper.evict(() => true)
   await deleteAutomation(owner.id, a.id)
   expect((await actions.tasks(canvas.id)).find((t) => t.id === taskId)?.failedAt).toBeTruthy()
   await persist.flush((id) => store.getFrame(id))

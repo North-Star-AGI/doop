@@ -221,14 +221,13 @@ function dropKey<K, V>(map: Map<K, V>, key: K) {
   })
 }
 
-/** Fill the log maps from the database at boot. Tasks and feedback are not among them: each
- *  canvas's are read when it opens (`loadTasks`); given here, they are those canvases' whole
- *  logs (a test's fixture). */
+/** A test's fixture: these canvases' whole logs, as if read. Nothing is read at boot: a canvas's
+ *  tasks, feedback, decisions and proposals are read when it opens (`logsKeeper`). */
 export function hydrateLogs(data: {
   tasks?: Map<string, AgentTask[]>
   feedback?: Map<string, TaskFeedback[]>
-  decisions: Map<string, DesignDecision[]>
-  proposals: Map<string, MemoryProposal[]>
+  decisions?: Map<string, DesignDecision[]>
+  proposals?: Map<string, MemoryProposal[]>
 }) {
   const now = Date.now()
   for (const [canvasId, list] of data.tasks ?? []) {
@@ -239,8 +238,14 @@ export function hydrateLogs(data: {
     feedbackLog.set(canvasId, list)
     tasksUsed.set(canvasId, now)
   }
-  for (const [canvasId, list] of data.decisions) decisionLog.set(canvasId, list)
-  for (const [canvasId, list] of data.proposals) proposalLog.set(canvasId, list)
+  for (const [canvasId, list] of data.decisions ?? []) {
+    decisionLog.set(canvasId, list)
+    memoryLogsUsed.set(canvasId, now)
+  }
+  for (const [canvasId, list] of data.proposals ?? []) {
+    proposalLog.set(canvasId, list)
+    memoryLogsUsed.set(canvasId, now)
+  }
 }
 
 /** One line of a canvas's activity: stored, and sent to its room, once the operation commits.
@@ -355,7 +360,10 @@ export async function canvasesWithWaitingWork(canvasIds: readonly string[]): Pro
     persist.canvasesWithWaitingFeedback(canvasIds),
     persist.canvasesWithWaitingComments(canvasIds),
   ])
-  return canvasIds.filter((id) => waiting.some((set) => set.has(id)) || pendingWorkAgentsNow(id).length > 0)
+  /* a canvas not in memory has nothing waiting there: it leaves memory only once its writes landed */
+  return canvasIds.filter(
+    (id) => waiting.some((set) => set.has(id)) || (!!store.canvasIfLoaded(id) && pendingWorkAgentsNow(id).length > 0),
+  )
 }
 
 /** Canvases with an unfinished task, in the table or in memory: what a Live Activity follows. */
@@ -531,8 +539,10 @@ function takeTasks(canvasId: string, read: { tasks: AgentTask[]; feedback: TaskF
  *  up is saved again from memory, which is its only copy, and the canvas waits for it. */
 function evictTasks(idle: (canvasId: string, usedAt: number) => boolean) {
   for (const [canvasId, usedAt] of tasksUsed) {
-    if (store.getCanvas(canvasId) && !idle(canvasId, usedAt)) continue
-    if (store.getCanvas(canvasId) && persist.taskWritesPending(canvasId)) {
+    /* a canvas deleted, or dropped from memory (CANVASES_ON_DEMAND), lets its tasks go */
+    const open = !!store.canvasIfLoaded(canvasId)
+    if (open && !idle(canvasId, usedAt)) continue
+    if (open && persist.taskWritesPending(canvasId)) {
       const lost = persist.lostTaskWrites(canvasId)
       for (const task of tasksNow(canvasId)) if (lost.tasks.includes(task.id)) persist.saveTask(canvasId, task)
       for (const feedback of feedbackNow(canvasId))
@@ -2793,7 +2803,8 @@ export function announceTeam(canvasId: string) {
  *  and its automation steps offer what the team now has. */
 export function broadcastCustomAgents(scope: { workspaceId: string } | { ownerId: string }) {
   for (const canvasId of openRooms()) {
-    const canvas = store.getCanvas(canvasId)
+    /* a room whose canvas is still being read has nothing on screen to update yet */
+    const canvas = store.canvasIfLoaded(canvasId)
     if (!canvas) continue
     const hears =
       'workspaceId' in scope
@@ -3984,6 +3995,67 @@ const MAX_REFERENCES = 12
 const decisionLog = new Map<string, DesignDecision[]>() // canvasId -> newest first
 const proposalLog = new Map<string, MemoryProposal[]>() // canvasId -> newest first
 
+/* A canvas's decisions and proposals are in memory while it is open, as its tasks are: read when
+   something opens it (`memoryLogsGate`, through store.loadContent), changed there and written
+   through, and dropped once it has been left alone (`evictMemoryLogs`). Their readers below run
+   on a canvas that is open. */
+
+/** canvases whose decisions and proposals are in memory -> when something last asked for them */
+const memoryLogsUsed = new Map<string, number>()
+const memoryLogsReading = new Map<string, Promise<void>>()
+
+/** Undefined when the canvas's decisions and proposals are in memory (which counts as asking for
+ *  them) or the canvas is not, else their read, shared by concurrent calls. */
+function memoryLogsGate(canvasId: string): Promise<void> | undefined {
+  if (memoryLogsUsed.has(canvasId)) {
+    memoryLogsUsed.set(canvasId, Date.now())
+    return undefined
+  }
+  if (!store.canvasIfLoaded(canvasId)) return undefined
+  let reading = memoryLogsReading.get(canvasId)
+  if (!reading) {
+    reading = persist
+      .readMemoryLogs(canvasId)
+      .then((read) => {
+        if (memoryLogsUsed.has(canvasId) || !store.canvasIfLoaded(canvasId)) return
+        /* joined to what was recorded while the read was out: same records, same lists */
+        const join = <T extends { id: string; at: number }>(log: Map<string, T[]>, stored: T[]) => {
+          const list = log.get(canvasId) ?? []
+          const ids = new Set(list.map((record) => record.id))
+          const joined = [...list, ...stored.filter((record) => !ids.has(record.id))].sort((a, b) => b.at - a.at)
+          list.length = 0
+          list.push(...joined)
+          if (list.length) log.set(canvasId, list)
+        }
+        join(decisionLog, read.decisions)
+        join(proposalLog, read.proposals)
+        memoryLogsUsed.set(canvasId, Date.now())
+      })
+      .finally(() => memoryLogsReading.delete(canvasId))
+    memoryLogsReading.set(canvasId, reading)
+  }
+  return reading
+}
+
+/** Drop the decisions and proposals of canvases `idle` passes, or that left memory, unless one of
+ *  their writes has not landed: one given up is saved again from memory, its only copy. */
+function evictMemoryLogs(idle: (canvasId: string, usedAt: number) => boolean) {
+  for (const [canvasId, usedAt] of memoryLogsUsed) {
+    if (store.canvasIfLoaded(canvasId) && !idle(canvasId, usedAt)) continue
+    const writes = persist.memoryLogWrites(canvasId)
+    if (writes.pending) {
+      for (const decision of getDecisions(canvasId))
+        if (writes.lost.decisions.includes(decision.id)) persist.saveDecision(canvasId, decision)
+      for (const proposal of getProposals(canvasId))
+        if (writes.lost.proposals.includes(proposal.id)) persist.saveProposal(canvasId, proposal)
+      continue
+    }
+    decisionLog.delete(canvasId)
+    proposalLog.delete(canvasId)
+    memoryLogsUsed.delete(canvasId)
+  }
+}
+
 export function getDecisions(canvasId: string): DesignDecision[] {
   return decisionLog.get(canvasId) ?? []
 }
@@ -4149,9 +4221,11 @@ export const resolveProposal = atomic(function resolveProposal(
 /* so a caller cannot see an empty board because nothing loaded it.    */
 /* ------------------------------------------------------------------ */
 
-/** `run` once the canvas's tasks and feedback are in memory. */
+/** `run` once the canvas's tasks and feedback are in memory, the canvas opened first when it is
+ *  not (a job or a timer that names a canvas left idle: store.open). */
 function onTasks<A extends unknown[], R>(run: (canvasId: string, ...args: A) => R) {
   return async (canvasId: string, ...args: A): Promise<R> => {
+    if (!store.canvasIfLoaded(canvasId)) await store.open(canvasId)
     await loadTasks(canvasId)
     return run(canvasId, ...args)
   }
@@ -4195,6 +4269,17 @@ export const failCard = onTasks(failCardNow)
 export const stopCard = onTasks(stopCardNow)
 export const retryCard = onTasks(retryCardNow)
 
-/** Wired by server/index.ts: a canvas's tasks are read with its content and let go with it
- *  (store.keepPerCanvas). */
-export const tasksKeeper = { load: tasksGate, evict: evictTasks }
+/** Wired by server/index.ts: a canvas's tasks, feedback, decisions and proposals are read with its
+ *  content and let go with it (store.keepPerCanvas). */
+export const logsKeeper = {
+  load(canvasId: string): Promise<void> | undefined {
+    const tasksRead = tasksGate(canvasId)
+    const logsRead = memoryLogsGate(canvasId)
+    if (!tasksRead || !logsRead) return tasksRead ?? logsRead
+    return Promise.all([tasksRead, logsRead]).then(() => undefined)
+  },
+  evict(idle: (canvasId: string, usedAt: number) => boolean) {
+    evictTasks(idle)
+    evictMemoryLogs(idle)
+  },
+}

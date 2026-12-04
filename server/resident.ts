@@ -206,8 +206,9 @@ async function sweep(canvasId: string) {
   let release = () => {}
   try {
     /* only a canvas with work is loaded (wake() asks the table which canvases have work before it
-       sweeps them). Its comments are read when one of them asks an agent for work; its tasks are
-       read by asking */
+       sweeps them). It is opened first (a timer or a job may name one left idle: store.open); its
+       comments are read when one of them asks an agent for work; its tasks are read by asking */
+    await store.open(canvasId)
     await actions.loadAgentComments(canvasId)
     if (!(await actions.pendingWorkAgents(canvasId)).length) return
     await store.load(canvasId)
@@ -1837,14 +1838,14 @@ function checkedInput(name: string, input: unknown): { ok: true; input: unknown 
   return { ok: false, error: `Invalid arguments for ${name}: ${issues.join('; ')}` }
 }
 
+/* access is read from Postgres by the canvas's id alone (no role for a canvas with no row): the canvas itself is
+   loaded afterwards, where a read that fails is the tool's error (withCanvasHeld) */
 async function canReadCanvas(userId: string, canvasId: string): Promise<boolean> {
-  const other = store.getCanvas(canvasId)
-  return !!other && roleAllows(await canvasRole(userId, other), 'view')
+  return roleAllows(await canvasRole(userId, { id: canvasId }), 'view')
 }
 
 async function canEditCanvas(userId: string, canvasId: string): Promise<boolean> {
-  const other = store.getCanvas(canvasId)
-  return !!other && roleAllows(await canvasRole(userId, other), 'edit')
+  return roleAllows(await canvasRole(userId, { id: canvasId }), 'edit')
 }
 
 /** Whose access a run reads other canvases with: the person who asked, else the account the run is billed to (an
@@ -1869,12 +1870,17 @@ const READS_ELSEWHERE = new Set([
 const FRAME_NOT_READABLE =
   'frame not found on this canvas or on one the person you work for can view. For a frame on another canvas, call get_canvas with that canvas_id first, then use a frame id it lists.'
 
-/** The other canvas a call reads, if it reads one: the canvas it names, or the canvas of the frame it names. */
-function canvasReadElsewhere(tool: string, input: unknown, canvasId: string): string | undefined {
+/** The other canvas a call reads, if it reads one: the canvas it names, or the canvas of the frame it names (found by
+ *  the frame's row when that canvas is not in memory: store.openFrame). */
+async function canvasReadElsewhere(tool: string, input: unknown, canvasId: string): Promise<string | undefined> {
   if (!READS_ELSEWHERE.has(tool) || typeof input !== 'object' || input === null) return undefined
   const { canvas_id: named, frame_id: frameId } = input as Record<string, unknown>
   const other =
-    typeof named === 'string' ? named : typeof frameId === 'string' ? store.getFrame(frameId)?.canvasId : undefined
+    typeof named === 'string'
+      ? named
+      : typeof frameId === 'string'
+        ? (store.getFrame(frameId) ?? (await store.openFrame(frameId).catch(() => undefined)))?.canvasId
+        : undefined
   return other && other !== canvasId ? other : undefined
 }
 
@@ -1998,7 +2004,7 @@ export async function execTool(
 
   const toCheckBefore = uncheckedKey(uncheckedChanges(runState, canvasId))
   /* a read of another canvas goes only where the person the run works for can look */
-  const elsewhere = checked.ok ? canvasReadElsewhere(block.name, block.input, canvasId) : undefined
+  const elsewhere = checked.ok ? await canvasReadElsewhere(block.name, block.input, canvasId) : undefined
   const reader = readerOf(runState)
   const outOfReach = !!elsewhere && !(reader && (await canReadCanvas(reader, elsewhere)))
   /* one tool call is one operation, as over MCP: a work budget of its own (server/workBudget.ts) */

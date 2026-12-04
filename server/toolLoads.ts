@@ -6,24 +6,34 @@ import { runOperation } from './workBudget.ts'
 import { WriteRefusedError } from './writeRefusal.ts'
 
 /** The canvases a tool call names: `canvas_id`, and the canvases of
- *  `frame_id` / `frame_ids`. */
-function argsCanvases(args: unknown): string[] {
-  if (!args || typeof args !== 'object') return []
+ *  `frame_id` / `frame_ids`, found in memory. The frames whose canvas is not
+ *  in memory are listed apart, for `withArgsCanvases` to find by their rows. */
+function argsCanvases(args: unknown): { canvasIds: Set<string>; unplaced: string[] } {
+  const canvasIds = new Set<string>()
+  const unplaced: string[] = []
+  if (!args || typeof args !== 'object') return { canvasIds, unplaced }
   const { canvas_id, frame_id, frame_ids } = args as Record<string, unknown>
-  const ids = new Set<string>()
-  if (typeof canvas_id === 'string') ids.add(canvas_id)
+  if (typeof canvas_id === 'string') canvasIds.add(canvas_id)
   for (const id of [frame_id, ...(Array.isArray(frame_ids) ? frame_ids : [])]) {
-    const canvasId = typeof id === 'string' ? store.getFrame(id)?.canvasId : undefined
-    if (canvasId) ids.add(canvasId)
+    if (typeof id !== 'string') continue
+    const canvasId = store.getFrame(id)?.canvasId
+    if (canvasId) canvasIds.add(canvasId)
+    else unplaced.push(id)
   }
-  return [...ids]
+  return { canvasIds, unplaced }
 }
 
 /** Load the canvases a tool call names and hold them while `run` works, so
  *  tools keep reading the store synchronously and a slow one (an import
  *  waiting on another service) keeps its canvas (store.load, store.hold). */
 export async function withArgsCanvases<T>(args: unknown, run: () => T | Promise<T>, tool = ''): Promise<T> {
-  const canvasIds = argsCanvases(args)
+  const named = argsCanvases(args)
+  /* a frame whose canvas left memory (or no such frame): found by its row, which opens its canvas */
+  for (const frameId of named.unplaced) {
+    const canvasId = (await store.openFrame(frameId))?.canvasId
+    if (canvasId) named.canvasIds.add(canvasId)
+  }
+  const canvasIds = [...named.canvasIds]
   await Promise.all(canvasIds.map((id) => store.load(id)))
   const releases = canvasIds.map((id) => store.hold(id))
   try {

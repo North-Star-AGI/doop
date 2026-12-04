@@ -536,19 +536,25 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       inputSchema: {},
     },
     /* '' matches no ownerId: a session without a user sees nothing */
-    async () =>
-      text(
-        (await canvasesFor(ownerId ?? '')).map((m) => ({
+    async () => {
+      const listed = await canvasesFor(ownerId ?? '')
+      /* a canvas not in memory is counted from the table, never opened for a list */
+      const unloaded = listed.filter((m) => !store.canvasIfLoaded(m.id)).map((m) => m.id)
+      const stored = unloaded.length ? await persist.guidelineCounts(unloaded) : new Map<string, number>()
+      return text(
+        listed.map((m) => ({
           ...m,
           ...(m.workspaceId
             ? { workspace_id: m.workspaceId, workspace_name: workspaces.getWorkspace(m.workspaceId)?.name }
             : {}),
-          /* count what get_canvas will actually return — demo frames are hidden from agents */
-          frameCount: store.getCanvas(m.id)?.frames.filter((f) => !f.demo).length ?? m.frameCount,
+          /* count what get_canvas will actually return — demo frames are hidden from agents. A
+             canvas not in memory keeps the count its rows gave */
+          frameCount: store.canvasIfLoaded(m.id)?.frames.filter((f) => !f.demo).length ?? m.frameCount,
           ...(m.folderId ? { folder_id: m.folderId, folder_name: folders.getFolder(m.folderId)?.name } : {}),
-          guidelinesCount: store.getGuidelines(m.id).length,
+          guidelinesCount: store.canvasIfLoaded(m.id)?.guidelines?.length ?? stored.get(m.id) ?? 0,
         })),
-      ),
+      )
+    },
   )
 
   server.registerTool(

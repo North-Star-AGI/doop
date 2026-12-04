@@ -259,9 +259,8 @@ await hydrateLibraries() // and the workspace library components they name
 billing.reportBillingConfig()
 /* before any canvas's tasks are read: what the last process left half done ends visibly */
 await persist.settleInterruptedWork()
-actions.hydrateLogs(data)
-/* a canvas's tasks and feedback are read when it opens, and let go when it is left alone */
-store.keepPerCanvas(actions.tasksKeeper)
+/* a canvas's tasks, feedback, decisions and proposals are read when it opens, and let go when it is left alone */
+store.keepPerCanvas(actions.logsKeeper)
 seed()
 
 /* Never-attempted queued cards get their first pickup after boot. Interrupted

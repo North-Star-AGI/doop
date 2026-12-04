@@ -1,6 +1,6 @@
 import { env } from './env.ts'
 import Anthropic from '@anthropic-ai/sdk'
-import { store } from './store.ts'
+import { NO_PAGES, store } from './store.ts'
 import * as actions from './actions.ts'
 
 /**
@@ -34,9 +34,12 @@ const running = new Set<string>()
  *  then check whether enough decisions accumulated to propose a rule. */
 export function onDecision(canvasId: string, decisionId: string) {
   if (!getClient()) return
-  summarizeDecision(canvasId, decisionId)
+  /* the model calls take seconds: the canvas stays in memory until they are done (store.hold) */
+  const release = store.hold(canvasId, NO_PAGES)
+  void summarizeDecision(canvasId, decisionId)
     .catch((err) => console.error('[distill] summarize failed', err))
-    .finally(() => maybeDistill(canvasId))
+    .then(() => maybeDistill(canvasId))
+    .finally(release)
 }
 
 async function summarizeDecision(canvasId: string, decisionId: string) {
@@ -74,13 +77,13 @@ Rewrite it as ONE short, general style preference for this project's design memo
    standing rule on its own; "nudge this button left" is not), so the bar
    lives in the judge prompt, not in a counter. Decisions are only consumed
    when a rule IS proposed, so slow-building patterns keep their evidence. */
-function maybeDistill(canvasId: string) {
+async function maybeDistill(canvasId: string): Promise<void> {
   if (!getClient() || running.has(canvasId)) return
   if (actions.undistilledDecisions(canvasId).length === 0) return
   /* one open proposal at a time — a stack of pending cards reads as spam */
   if (actions.getProposals(canvasId).some((p) => p.status === 'pending')) return
   running.add(canvasId)
-  distill(canvasId)
+  await distill(canvasId)
     .catch((err) => console.error('[distill] run failed', err))
     .finally(() => running.delete(canvasId))
 }
