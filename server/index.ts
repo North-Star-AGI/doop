@@ -89,6 +89,7 @@ import {
   canvasRole,
   canvasesAllowing,
   canvasesFor,
+  canvasNamesFor,
   canvasesHeld,
   listedCanvasesFor,
   connectionsAccess,
@@ -2222,7 +2223,7 @@ app.post('/api/canvases/:id/claim', async (req, res) => {
 
 /* recent activity across all of the user's canvases, for the home dashboard */
 app.get('/api/home/activity', async (req, res) => {
-  const names = new Map((await canvasesFor(req.user!.id)).map((c) => [c.id, c.name]))
+  const names = await canvasNamesFor(req.user!.id)
   const items = await persist.readRecentActivity([...names.keys()], 14)
   res.json(items.map((item) => ({ ...item, canvasName: names.get(item.canvasId) ?? '' })))
 })
