@@ -227,6 +227,23 @@ describe.skipIf(!findBrowserPath())('drawing on the canvas', { timeout: 30_000 }
   const stageCursor = () =>
     page.$eval('.stage', (el) => decodeURIComponent(getComputedStyle(el).cursor).match(/data-cursor='([^']+)'/)?.[1])
 
+  /* the snap reach is 8 screen px, so a zoom alone, the pointer still, can
+     take the badge off the first anchor and give it back */
+  it('updates the pen badge when the zoom changes under a still pointer', async () => {
+    await page.evaluate(() => window.drawingHarness.viewport({ x: 40, y: 20, zoom: 1 }))
+    await page.click('[aria-label="Vector path"]')
+    await page.mouse.click(220, 250)
+    await page.mouse.click(420, 250)
+    await page.mouse.click(420, 450)
+    await page.mouse.move(226, 250)
+    await page.waitForSelector('[data-path-snap="close"]')
+    expect(await stageCursor()).toBe('pen-close')
+    await page.evaluate(() => window.drawingHarness.viewport({ x: 40, y: 20, zoom: 2 }))
+    await expect.poll(stageCursor).toBe('pen')
+    await page.evaluate(() => window.drawingHarness.viewport({ x: 40, y: 20, zoom: 1 }))
+    await expect.poll(stageCursor).toBe('pen-close')
+  })
+
   it('snaps to intermediate anchors and lets Alt place a point freely', async () => {
     await page.click('[aria-label="Vector path"]')
     expect(await stageCursor()).toBe('pen')
