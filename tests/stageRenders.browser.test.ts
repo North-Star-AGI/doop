@@ -3,52 +3,7 @@ import type { Page } from 'puppeteer-core'
 import { findBrowserPath } from '../server/screenshot'
 import { pagePerTest } from './browser'
 import { canvasFrame, openCanvasPage } from './canvasPageFixture'
-
-declare global {
-  interface Window {
-    /** how many commits rendered the Stage since the count was last reset */
-    stageRenders: number
-  }
-}
-
-/**
- * Counts the Stage's renders through React's devtools hook, which a
- * production build calls on every commit too. The Stage is the component
- * whose first hook is the ref holding the `.stage` element; each render gives
- * it a fresh list of hooks, so a list not seen before is a render.
- */
-async function countStageRenders(page: Page): Promise<void> {
-  await page.evaluateOnNewDocument(() => {
-    type Hook = { memoizedState?: { current?: unknown } } | null
-    type Fiber = { tag: number; return: Fiber | null; alternate: Fiber | null; memoizedState: Hook }
-    const FUNCTION_COMPONENT = 0
-    const seen = new WeakSet<object>()
-    window.stageRenders = 0
-    Object.defineProperty(window, '__REACT_DEVTOOLS_GLOBAL_HOOK__', {
-      value: {
-        supportsFiber: true,
-        renderers: new Map(),
-        inject: () => 1,
-        checkDCE: () => {},
-        onScheduleFiberRoot: () => {},
-        onCommitFiberUnmount: () => {},
-        onPostCommitFiberRoot: () => {},
-        onCommitFiberRoot: () => {
-          const el = document.querySelector('.stage')
-          if (!el) return
-          const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'))
-          let fiber = key ? ((el as unknown as Record<string, Fiber>)[key] ?? null) : null
-          while (fiber && !(fiber.tag === FUNCTION_COMPONENT && fiber.memoizedState?.memoizedState?.current === el))
-            fiber = fiber.return
-          if (!fiber) return
-          const lists = [fiber.memoizedState, fiber.alternate?.memoizedState].filter((list) => !!list)
-          if (lists.some((list) => !seen.has(list))) window.stageRenders++
-          for (const list of lists) seen.add(list)
-        },
-      },
-    })
-  })
-}
+import { countRenders, renderCount, resetRenderCounts } from './renderCounts'
 
 /* the camera reaches the screen behind React's back (Stage's store
    subscription), so a zoom or a pan with nothing drawn renders no Stage */
@@ -59,7 +14,7 @@ describe.skipIf(!findBrowserPath())('the Stage on a camera move', () => {
     page = await pages.open()
     page.setDefaultTimeout(10_000)
     await page.setViewport({ width: 1400, height: 900 })
-    await countStageRenders(page)
+    await countRenders(page, { Stage: '.stage' })
     await openCanvasPage(page, [canvasFrame({ id: 'board', name: 'Board', x: 0, y: 0, width: 800, height: 600 })])
   })
 
@@ -74,7 +29,7 @@ describe.skipIf(!findBrowserPath())('the Stage on a camera move', () => {
     })
     await page.mouse.move(at.x, at.y)
     const before = await zoom()
-    await page.evaluate(() => (window.stageRenders = 0))
+    await resetRenderCounts(page)
     await page.keyboard.down('Control')
     for (let step = 0; step < 5; step++) {
       await page.mouse.wheel({ deltaY: 40 })
@@ -89,10 +44,10 @@ describe.skipIf(!findBrowserPath())('the Stage on a camera move', () => {
     /* past the 250ms the Stage waits for the zoom to settle */
     await new Promise((r) => setTimeout(r, 400))
     await nextFrames()
-    expect(await page.evaluate(() => window.stageRenders)).toBe(0)
+    expect(await renderCount(page, 'Stage')).toBe(0)
 
     /* the count does see a render: a new tool is one */
     await page.keyboard.press('KeyP')
-    await page.waitForFunction(() => window.stageRenders > 0)
+    await page.waitForFunction(() => (window.renderCounts.Stage ?? 0) > 0)
   })
 })

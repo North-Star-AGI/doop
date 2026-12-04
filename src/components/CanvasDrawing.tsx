@@ -374,10 +374,14 @@ function DrawingPreview({
   onText: (text: string, height: number) => void
   onFinish: () => void
 }) {
-  const zoom = useStore((s) => s.viewport.zoom)
+  const d = draft.drawing
+  /* the anchor the pointer snaps to depends on the zoom, so it is worked out
+     inside the selector: a zoom step renders this only when the anchor changes */
+  const snapped = useStore((s) =>
+    d.tool === 'path' && hover && !hover.unsnapped ? nearestPathAnchor(d.points ?? [], hover, s.viewport.zoom) : null,
+  )
   const t = useT()
   const paper = usePaper()
-  const d = draft.drawing
   const ink = drawingInk(draft.target, paper.tone)
   if (draft.typing)
     return (
@@ -406,7 +410,6 @@ function DrawingPreview({
     )
   if (d.tool === 'path') {
     const points = d.points ?? []
-    const snapped = hover && !hover.unsnapped ? nearestPathAnchor(points, hover, zoom) : null
     const closing = snapped === 0 && points.length >= 2
     const at = snapped === null ? hover : { x: points[snapped]!.x, y: points[snapped]!.y }
     const preview = pathDrawing(at && !d.closed && !closing ? [...points, at] : points, d.closed || closing)

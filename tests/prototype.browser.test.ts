@@ -19,6 +19,7 @@ type Fixture = {
   mountStage: (prototypeMode: boolean) => void
   selectFrame: (id: string | null) => void
   pickElement: (el: { frameId: string; selector: string } | null) => void
+  setViewport: (viewport: { x: number; y: number; zoom: number }) => void
 }
 
 const doc = (body: string) =>
@@ -958,6 +959,31 @@ describe.skipIf(!findBrowserPath())('prototype player', { timeout: 30_000 }, () 
       )
       /* the anchored overlay of another button shows nothing for this one */
       expect(await page.$$('[data-proto-anchor-preview]')).toHaveLength(1)
+    })
+
+    /* the preview's label and the connect handle are sized in screen px
+       through --zoom, so they keep their size at any zoom without a render */
+    it('keeps the anchor preview label and the connect handle at their screen size at 25%, 100% and 400%', async () => {
+      await page.evaluate(() => (window as unknown as Fixture).mountStage(true))
+      await page.waitForSelector('iframe[data-doop-frame]')
+      await page.evaluate(() => (window as unknown as Fixture).pickElement({ frameId: 'home', selector: '#drop' }))
+      await page.waitForSelector('[data-proto-handle]')
+      const labels: number[] = []
+      for (const zoom of [0.25, 1, 4]) {
+        await page.evaluate((zoom) => (window as unknown as Fixture).setViewport({ x: 40, y: 40, zoom }), zoom)
+        await nextFrames(page)
+        const preview = await box('[data-proto-anchor-preview="dropmenu"]')
+        const handle = await box('[data-proto-handle]')
+        labels.push((await box('[data-proto-anchor-preview="dropmenu"] > span')).height)
+        expect(preview.width).toBeCloseTo(160 * zoom, 0)
+        expect(handle.width).toBeCloseTo(14, 0)
+        expect(handle.height).toBeCloseTo(14, 0)
+        /* centred on #drop's right edge, half way down it (160 and 30 world px
+           from the frame's corner); the preview's box starts 64 below that corner */
+        expect(Math.abs(handle.left + 7 - preview.left - 160 * zoom)).toBeLessThan(1 + zoom)
+        expect(Math.abs(handle.top + 7 - preview.top - (30 - 64) * zoom)).toBeLessThan(1 + zoom)
+      }
+      expect(Math.max(...labels) - Math.min(...labels)).toBeLessThan(0.5)
     })
 
     it('opens an overlay with no settings centred over a scrim that closes it, as before', async () => {
