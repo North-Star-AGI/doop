@@ -241,6 +241,9 @@ export interface State {
    *  loaded page it lands on is loaded no more until it is read again */
   upsertFrame(f: Frame | WireFrame): void
   patchFrameLocal(frameId: string, patch: Partial<Frame>): void
+  /** several frames patched (keyed by id) and, when given, the snap guides set, in one store
+   *  update: a drag step moves its whole group without every subscriber checking once per frame */
+  patchFramesLocal(patches: Readonly<Record<string, Partial<Frame>>>, snapGuides?: SnapGuide[]): void
   removeFrame(frameId: string): void
   renameCanvasLocal(name: string): void
   closeSharingLocal(): void
@@ -680,12 +683,23 @@ export const useStore = create<State>((set, get) => ({
           : {}),
       }
     }),
-  patchFrameLocal: (frameId, patch) =>
+  patchFrameLocal: (frameId, patch) => get().patchFramesLocal({ [frameId]: patch }),
+  patchFramesLocal: (patches, snapGuides) =>
     set((s) => {
-      if (!s.canvas) return {}
-      const local = asSource(patch, s.canvas.components)
-      const frames = s.canvas.frames.map((f) => (f.id === frameId ? { ...f, ...local } : f))
-      return { canvas: { ...s.canvas, frames: 'z' in patch ? sortByStack(frames) : frames } }
+      /* no guides before and none now keeps the array, so the guide layer does not render again */
+      const guides = snapGuides && (snapGuides.length || s.snapGuides.length) ? { snapGuides } : {}
+      const { canvas } = s
+      if (!canvas) return guides
+      const locals = new Map<string, Partial<Frame>>()
+      for (const [frameId, patch] of Object.entries(patches)) {
+        locals.set(frameId, asSource(patch, canvas.components))
+      }
+      const frames = canvas.frames.map((f) => {
+        const local = locals.get(f.id)
+        return local ? { ...f, ...local } : f
+      })
+      const restack = Object.values(patches).some((patch) => 'z' in patch)
+      return { canvas: { ...canvas, frames: restack ? sortByStack(frames) : frames }, ...guides }
     }),
   removeFrame: (frameId) =>
     set((s) => {

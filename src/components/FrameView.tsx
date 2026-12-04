@@ -813,14 +813,14 @@ export const FrameView = memo(function FrameView({
       let snapped = free ? { ...raw, guides: [] } : snapFrame(mode, raw, others, zoom, visibleGuides(), handle)
       /* with Shift the ratio wins: the snapped axis leads, the other follows */
       if (mode === 'resize' && keepRatio && !free) snapped = keepRatioAfterSnap(handle, from, raw, snapped)
-      useStore.getState().setSnapGuides(snapped.guides)
+      /* the guides and every frame of the group change in one store update: each one
+         has every subscriber on the canvas check again */
       if (mode === 'move') {
         /* the snapped delta of the dragged frame moves the whole group */
         const sdx = snapped.x - orig.x
         const sdy = snapped.y - orig.y
-        for (const g of group) {
-          useStore.getState().patchFrameLocal(g.id, { x: g.orig.x + sdx, y: g.orig.y + sdy })
-        }
+        const patches = Object.fromEntries(group.map((g) => [g.id, { x: g.orig.x + sdx, y: g.orig.y + sdy }]))
+        useStore.getState().patchFramesLocal(patches, snapped.guides)
       } else {
         const { x, y, width, height } = snapped
         if (imageAtPress && imageSrc) {
@@ -836,9 +836,9 @@ export const FrameView = memo(function FrameView({
              a render later, which drew a crop against the old size, a jitter */
           flushSync(() => {
             setImageDrag({ src: imageSrc, box, style: imageStyle })
-            useStore.getState().patchFrameLocal(frame.id, { x, y, width, height })
+            useStore.getState().patchFramesLocal({ [frame.id]: { x, y, width, height } }, snapped.guides)
           })
-        } else useStore.getState().patchFrameLocal(frame.id, { x, y, width, height })
+        } else useStore.getState().patchFramesLocal({ [frame.id]: { x, y, width, height } }, snapped.guides)
       }
       const live = useStore.getState().canvas?.frames ?? []
       for (const g of group) {
