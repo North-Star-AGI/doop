@@ -1,3 +1,4 @@
+import { reportError } from '../errorReports.ts'
 import { parseCardScope } from '../../shared/cardScope.ts'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
@@ -59,7 +60,7 @@ import type {
 const unawaitedWrites = new Set<Promise<unknown>>()
 
 function swallow(p: Promise<unknown>) {
-  const write = p.catch((err) => console.error('[db] write failed', err))
+  const write = p.catch((err: unknown) => reportError(err, { where: 'db.write' }))
   unawaitedWrites.add(write)
   void write.finally(() => unawaitedWrites.delete(write))
 }
@@ -391,7 +392,8 @@ async function writeWithRetries(key: string, write: () => Promise<unknown>, queu
       noteFailedWrite('components', !queue.next && wait === undefined)
       if (queue.next) return
       if (wait === undefined) {
-        console.error(`[db] component write failed for good: ${key.replace('\0', '/')}`, error)
+        console.error(`[db] component write failed for good: ${key.replace('\0', '/')}`)
+        reportError(error, { where: 'db.components.write_lost' })
         componentsUnfiled.add(key)
         return
       }
@@ -489,7 +491,8 @@ async function writeRow(table: string, id: string, canvasId: string | undefined,
       const wait = WRITE_RETRIES_MS[attempt]
       noteFailedWrite(table, wait === undefined)
       if (wait === undefined) {
-        console.error(`[db] ${table} write failed for good: ${id}`, error)
+        console.error(`[db] ${table} write failed for good: ${id}`)
+        reportError(error, { where: `db.${table}.write_lost`, canvasId })
         rowsUnfiled.set(key, canvasId)
         return
       }

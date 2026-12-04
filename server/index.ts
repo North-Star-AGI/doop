@@ -113,6 +113,7 @@ import { mountAgentApi } from './agentApi.ts'
 import { createImportedWebpageFrame } from './webpageImport.ts'
 import { refundUnlessDone } from './chargedWork.ts'
 import { RendererBusyError } from './renderBrowser.ts'
+import { reportError } from './errorReports.ts'
 import { getAsset, reconcileAssetRefs, beginTicketUpload, endTicketUpload, createAsset } from './assets.ts'
 import * as ingest from './ingest.ts'
 import * as agentKeys from './agentKeys.ts'
@@ -271,7 +272,7 @@ void imageDescriptions.startImageDescriptions(broadcast)
    sitewide 502s (2026-08-20). Log loudly instead — a real bug shows up here
    as a stack trace, not an outage. */
 process.on('unhandledRejection', (reason) => {
-  console.error('[unhandled-rejection]', reason)
+  reportError(reason, { where: 'process.unhandled_rejection', handled: false })
 })
 
 /* Shutdown (a deploy's SIGTERM): stop taking connections and requests, let the requests already
@@ -881,6 +882,7 @@ function sendRenderFailure(res: express.Response, error: unknown, fallback = 're
     res.set('Retry-After', '10')
     return res.status(503).json({ error: error.message })
   }
+  reportError(error, { where: 'render', req: res.req })
   return res.status(500).json({ error: error instanceof Error ? error.message : fallback })
 }
 
@@ -962,6 +964,7 @@ app.get('/a/:id.:ext', async (req, res) => {
     if (req.query.download !== undefined) res.set('Content-Disposition', `attachment; filename="${id}.${ext}"`)
     res.send(found.buf)
   } catch (e) {
+    reportError(e, { where: 'assets.read', req })
     res.status(500).json({ error: e instanceof Error ? e.message : 'asset fetch failed' })
   }
 })
@@ -981,6 +984,7 @@ app.get('/bg/:file', async (req, res) => {
     res.set('X-Content-Type-Options', 'nosniff')
     res.send(buf)
   } catch (e) {
+    reportError(e, { where: 'backgrounds.read', req })
     res.status(500).json({ error: e instanceof Error ? e.message : 'background fetch failed' })
   }
 })
@@ -1119,7 +1123,7 @@ app.all('/api/auth/{*splat}', async (req, res, next) => {
    caller. Everything it does is in server/workspaces.ts. */
 app.post('/stripe/webhook', express.raw({ type: '*/*', limit: '1mb' }), (req, res) => {
   workspaces.handleStripeWebhook(req, res).catch((err) => {
-    console.error('[billing] webhook crashed', err)
+    reportError(err, { where: 'billing.webhook_crashed', req })
     if (!res.headersSent) res.status(500).json({ error: 'webhook handling failed' })
   })
 })
@@ -1224,7 +1228,7 @@ app.post('/ingest/:key', express.json({ limit: '10mb', type: () => true }), (req
   ingest.handleIngest(req, res).catch((err) => {
     /* a refused write undoes the request; a failure after the frame was written leaves it */
     if (isImportWriteFailure(err)) undoRequestWrites(res)
-    console.error('[ingest] failed', err)
+    reportError(err, { where: 'ingest', req })
     if (!res.headersSent) res.status(500).json({ error: 'sync failed' })
   })
 })
@@ -1466,7 +1470,7 @@ app.post('/api/me/avatar', express.raw({ type: () => true, limit: MAX_AVATAR_BYT
   } catch (e) {
     if (e instanceof AvatarInputError) res.status(400).json({ error: e.message })
     else {
-      console.error('[avatar] upload failed', e)
+      reportError(e, { where: 'avatar.upload', req })
       res.status(500).json({ error: 'the photo could not be saved — try again' })
     }
   }
@@ -1664,14 +1668,20 @@ app.get('/api/agent-allowance', (req, res) => {
   allowance
     .getAllowance(req.user!.id)
     .then((a) => res.json(a))
-    .catch(() => res.status(500).json({ error: 'allowance unavailable' }))
+    .catch((error: unknown) => {
+      reportError(error, { where: 'agent_allowance.read', req })
+      res.status(500).json({ error: 'allowance unavailable' })
+    })
 })
 
 /* the connections the composer may send a task to, and the Settings default */
 app.get('/api/agent-runners', (req, res) => {
   listRunners(req.user!.id)
     .then((runners) => res.json(runners))
-    .catch(() => res.status(500).json({ error: 'runners unavailable' }))
+    .catch((error: unknown) => {
+      reportError(error, { where: 'agent_runners.list', req })
+      res.status(500).json({ error: 'runners unavailable' })
+    })
 })
 
 /* which connection comments, @mentions and automations run on; it has to be
@@ -1693,7 +1703,8 @@ app.put('/api/agent-runners/default', async (req, res) => {
     await setStoredDefault(userId, provider)
     res.json(await accountsView(userId))
     wakeUserWork(userId)
-  } catch {
+  } catch (error) {
+    reportError(error, { where: 'agent_runners.set_default', req })
     res.status(500).json({ error: 'could not change the default' })
   }
 })
@@ -1708,7 +1719,10 @@ app.get('/api/image-model', (req, res) => {
   imageModelAvailability(req.user!.id)
     /* whether the card may offer to add an image provider of one's own */
     .then((models) => res.json({ models, customProviders: customProvidersEnabled() }))
-    .catch(() => res.status(500).json({ error: 'image models unavailable' }))
+    .catch((error: unknown) => {
+      reportError(error, { where: 'image_model.read', req })
+      res.status(500).json({ error: 'image models unavailable' })
+    })
 })
 
 app.put('/api/image-model', async (req, res) => {
@@ -1837,7 +1851,7 @@ app.post('/api/canvases/:id/duplicate', async (req, res) => {
     const copy = await store.duplicateCanvas(source.id, req.user!.id, req.user!.name, { workspaceId })
     res.json(copy && withWireComponents(copy))
   } catch (error) {
-    console.error('[canvas] duplicate failed', error)
+    reportError(error, { where: 'canvas.duplicate', req })
     res.status(500).json({ error: 'could not duplicate canvas' })
   }
 })
@@ -2009,7 +2023,7 @@ app.get('/api/canvases/:id/people', async (req, res) => {
   mentionablePeople(c)
     .then((people) => res.json(people))
     .catch((err: unknown) => {
-      console.error(`[comments] could not list the people on ${c.id}`, err)
+      reportError(err, { where: 'canvas.people', req })
       res.status(500).json({ error: 'could not list the people on this canvas' })
     })
 })
@@ -2687,7 +2701,7 @@ app.post('/api/canvases/:id/pages/:pageId/duplicate', async (req, res) => {
     res.json({ page: copy.page, pages: copy.pages, frames: copy.frames })
   } catch (e) {
     if (e instanceof PageLimitError || e instanceof GuideLimitError) return res.status(400).json({ error: e.message })
-    console.error('[pages] duplicate failed', e)
+    reportError(e, { where: 'pages.duplicate', req })
     res.status(500).json({ error: 'Could not duplicate the page. Please try again.' })
   }
 })

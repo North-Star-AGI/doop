@@ -1,3 +1,4 @@
+import { reportError } from './errorReports.ts'
 import { env } from './env.ts'
 import express from 'express'
 import { and, eq, inArray } from 'drizzle-orm'
@@ -728,7 +729,7 @@ workspacesRouter.delete('/:id', async (req, res) => {
     await deleteWorkspace(ws.id)
     res.json({ ok: true })
   } catch (err) {
-    console.error('[workspaces] delete failed', err)
+    reportError(err, { where: 'workspaces.delete', req })
     res.status(500).json({ error: 'could not delete the workspace — try again' })
   }
 })
@@ -807,7 +808,7 @@ workspacesRouter.delete('/:id/members/:userId', async (req, res) => {
   try {
     if (!(await removeMember(ws.id, target))) return res.status(404).json({ error: 'not a member' })
   } catch (err) {
-    console.error('[workspaces] remove member failed', err)
+    reportError(err, { where: 'workspaces.remove_member', req })
     return res.status(500).json({ error: 'could not remove the member' })
   }
   res.json({ ok: true })
@@ -941,7 +942,7 @@ export async function handleStripeWebhook(req: express.Request, res: express.Res
     res.json({ received: true })
   } catch (err) {
     /* a 5xx makes Stripe retry, which is what we want for a transient failure */
-    console.error('[billing] webhook failed', err)
+    reportError(err, { where: 'billing.webhook', req })
     res.status(500).json({ error: 'webhook handling failed' })
   }
 }

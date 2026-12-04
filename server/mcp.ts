@@ -1,3 +1,4 @@
+import { reportError } from './errorReports.ts'
 import { env } from './env.ts'
 import { resolveAgentBrand } from '../shared/agentBrand.ts'
 import { agentKeyOf, isAgentsTask } from '../shared/agentIdentity.ts'
@@ -2565,7 +2566,7 @@ export async function handleMcpRequest(req: Request, res: Response) {
     await server.connect(transport)
     await transport.handleRequest(req, res, req.body)
   } catch (e) {
-    console.error('mcp error', e)
+    reportError(e, { where: 'mcp.request', req })
     if (!res.headersSent) {
       res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null })
     }

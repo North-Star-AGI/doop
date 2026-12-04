@@ -1,5 +1,6 @@
 import { useStore } from './store'
 import { frameHtmlReady } from './pages'
+import { reportFailedResponse, reportNetworkFailure } from './apiFailures'
 import type { InstanceSettings, InstanceSettingsPatch } from '../../shared/instanceSettings'
 import { beginFrameSave } from './frameSaves'
 import { COMPOSES_HEADER } from '../../shared/frameCompose'
@@ -506,13 +507,28 @@ export function errorMessage(err: unknown, fallback: string): string {
 }
 
 export async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await reportedFetch(url, {
     /* this client composes frames itself, so answers carry their source */
     headers: { 'Content-Type': 'application/json', [COMPOSES_HEADER]: '1' },
     ...init,
   })
   if (!res.ok) throw new ApiError(res.status, await res.text())
   return res.json()
+}
+
+/** `fetch` for the app's own API: a call the server failed (5xx) or that got no answer is
+ *  reported to analytics (src/lib/apiFailures.ts) on its way to the caller, who sees the
+ *  response or the rejection exactly as `fetch` gave it. */
+async function reportedFetch(url: string, init: RequestInit): Promise<Response> {
+  let res: Response
+  try {
+    res = await fetch(url, init)
+  } catch (error) {
+    reportNetworkFailure(init.method, url, error)
+    throw error
+  }
+  if (!res.ok) reportFailedResponse(init.method, url, res)
+  return res
 }
 
 export const api = {
@@ -714,7 +730,7 @@ export const api = {
     req(`/api/canvases/${canvasId}/proposals/${proposalId}`, { method: 'POST', body: JSON.stringify({ accept }) }),
   /* raw image bytes -> permanent /a/ URL (5 MB on Free, 100 MB on Pro; type sniffed server-side) */
   uploadAsset: async (canvasId: string, blob: Blob) => {
-    const res = await fetch(`/api/canvases/${canvasId}/assets`, {
+    const res = await reportedFetch(`/api/canvases/${canvasId}/assets`, {
       method: 'POST',
       headers: { 'Content-Type': blob.type || 'application/octet-stream' },
       body: blob,

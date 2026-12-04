@@ -1,3 +1,4 @@
+import { reportError } from './errorReports.ts'
 import express from 'express'
 import { store } from './store.ts'
 import { getUserName } from './auth.ts'
@@ -81,7 +82,7 @@ communityRouter.post('/:id/copy', async (req, res) => {
     store.recordCommunityCopy(source.id)
     res.json(withWireComponents(copy))
   } catch (error) {
-    console.error('[community] copy failed', error)
+    reportError(error, { where: 'community.copy', req })
     res.status(500).json({ error: 'could not copy this design' })
   }
 })
