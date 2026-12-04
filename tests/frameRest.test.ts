@@ -58,6 +58,10 @@ const { renderStamp, stampCurrent } = await import('../server/styleVersion.ts')
 const { transaction } = await import('../server/journal.ts')
 const { runOperation, usage } = await import('../server/workBudget.ts')
 const { canvasPages } = await import('../shared/pages.ts')
+
+/* the canvases stay in memory, as with someone in their room (their rows are not in this stand-in
+   database): only their pages leave when idle */
+store.setRoomOpen(() => true)
 type ComponentDef = import('../shared/components.ts').ComponentDef
 
 rows.atRest = (canvasId, html) => restingHtml(html, store.getComponents(canvasId))

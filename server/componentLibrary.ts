@@ -79,7 +79,7 @@ export function contentReachOf(canvas: Canvas): Set<string> {
   return reach
 }
 
-/** CANVASES_ON_DEMAND: the libraries of the canvas's workspace that left memory, read again
+/** The libraries of the canvas's workspace that left memory, read again
  *  (store.loadOthers), so `contentReachOf` and `librariesForCanvas` find them. Which workspace
  *  such a library is in is asked of the canvases' rows, and only when one is not in memory.
  *  Answers the libraries that could not be read, for the store to ask again next time. */

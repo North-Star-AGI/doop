@@ -2284,24 +2284,22 @@ const LOG_CAP = 100
 /* every column but the retired inline history, which is most of the table's bytes */
 const { legacyHistory: _legacyHistory, ...componentColumns } = getTableColumns(t.components)
 
-/** What boot reads. `'none'` (CANVASES_ON_DEMAND): no canvas; each is read when something opens it
- *  (`store.open`). */
-export async function hydrate(canvases: 'all' | 'none' = 'all'): Promise<Hydrated> {
-  const [read, legacyCommentSelectors] = await Promise.all([readCanvases(canvases), bootComments()])
+/** What boot reads: no canvas. Each is read when something opens it (`store.open`). */
+export async function hydrate(): Promise<Hydrated> {
+  const [read, legacyCommentSelectors] = await Promise.all([readCanvases('none'), bootComments()])
   /* earlier revisions are read per canvas when something needs them (store.loadRevisions) */
   revisionsFiled.clear()
   return { canvases: read, legacyCommentSelectors }
 }
 
-/** Has the database any canvas at all? What boot asks before it seeds or imports, when it has not
- *  read every canvas. */
+/** Has the database any canvas at all? What boot asks before it seeds or imports, since it reads
+ *  none. */
 export async function anyCanvas(): Promise<boolean> {
   const [row] = await db.select({ id: t.canvases.id }).from(t.canvases).limit(1)
   return row !== undefined
 }
 
-/** One canvas as boot reads every canvas (`hydrate`): its row, its frames without their HTML,
- *  members, components, tokens, guidelines and references. Undefined when it has no row. What
+/** One canvas whole: its row, its frames without their HTML, members, components, tokens, guidelines and references. Undefined when it has no row. What
  *  `store.open` reads for a canvas that is not in memory. */
 export async function readCanvas(canvasId: string): Promise<Canvas | undefined> {
   const [canvas] = await readCanvases({ id: canvasId })
@@ -2327,14 +2325,14 @@ export function canvasWritesPending(canvas: Canvas): boolean {
 }
 
 /** The rows of a table whose canvas id column is `column` that belong to the canvases `which` names:
- *  every canvas, or one. */
-function ofCanvases(which: Exclude<CanvasesRead, 'none'>, column: AnyPgColumn): SQL | undefined {
-  return which === 'all' ? undefined : eq(column, which.id)
+ *  one. */
+function ofCanvases(which: { id: string }, column: AnyPgColumn): SQL {
+  return eq(column, which.id)
 }
 
-type CanvasesRead = 'all' | 'none' | { id: string }
+type CanvasesRead = 'none' | { id: string }
 
-/** Every canvas, none, or the one named, with what boot reads for each. */
+/** No canvas, or the one named, with what boot reads for each. */
 async function readCanvases(which: CanvasesRead): Promise<Canvas[]> {
   if (which === 'none') return []
   const [canvasRows, frameRows, guidelineRows, componentRows, tokenRows, referenceRows, memberRows] = await Promise.all(

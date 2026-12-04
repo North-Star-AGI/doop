@@ -46,7 +46,14 @@ vi.mock('../server/db/index.ts', async () => {
   const schema = await import('../server/db/schema.ts')
   return { db: drizzle(new PGlite(), { schema }) }
 })
-vi.mock('../server/db/persist.ts', () => ({ saveCanvas: () => {}, saveFrame: () => {}, saveActivity: () => {} }))
+vi.mock('../server/db/persist.ts', () => ({
+  saveCanvas: () => {},
+  saveFrame: () => {},
+  saveActivity: () => {},
+  deleteCanvas: () => {},
+  /* no canvas has a row here: one not in memory is gone */
+  readCanvas: async () => undefined,
+}))
 vi.mock('../server/storage.ts', () => ({
   storageMode: 'disk',
   putObject: async (key: string, buf: Buffer) => void mocks.objects.set(key, buf),
@@ -589,10 +596,11 @@ describe('queue failure regressions', () => {
 
   it('checks for canvas deletion again after loading the image', async () => {
     const storage = await import('../server/storage.ts')
+    const { transaction } = await import('../server/journal.ts')
     const canvasId = canvas()
     const asset = await createAsset(png, { canvasId, uploadedBy: 'alice' })
     const read = vi.spyOn(storage, 'getObject').mockImplementationOnce(async () => {
-      store.canvases.delete(canvasId)
+      transaction(() => store.deleteCanvas(canvasId))
       return png
     })
     try {

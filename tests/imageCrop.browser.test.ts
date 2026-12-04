@@ -4,6 +4,10 @@ import sharp from 'sharp'
 import { findBrowserPath, renderFrame } from '../server/screenshot'
 import { fixtureUrl, pagePerTest } from './browser'
 import type { Frame } from '../shared/types'
+import { store } from '../server/store'
+
+/* the frame's canvas in memory, as the entry point that renders it opens it */
+store.init([{ id: 'c', name: 'Crop', createdAt: 0, updatedAt: 0, frames: [] }])
 
 interface CropHarness {
   seed: (frame: Frame) => void

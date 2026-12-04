@@ -27,6 +27,7 @@ vi.mock('../server/db/persist.ts', () => ({
   hasOpenAgentComments: async () => false,
   saveDecision: () => {},
   saveProposal: () => {},
+  readCanvas: async () => undefined,
 }))
 vi.mock('../server/fonts.ts', () => ({ fontsForCanvas: () => [] }))
 const actions = await import('../server/actions.ts')
@@ -149,6 +150,8 @@ describe('the canvas write entry, on its local host', () => {
     })
     const moved = await runCanvasWrite(canvasId, { type: 'frame-meta', frameId: id, patch: { x: 40 }, actor: agent })
     expect(moved.ok && moved.value.x).toBe(40)
+    /* opened first, as the entry point does: it has no row */
+    await store.open('no-such-canvas')
     expect(
       await runCanvasWrite('no-such-canvas', { type: 'frame-meta', frameId: 'gone', patch: { x: 1 }, actor: agent }),
     ).toEqual({ ok: false, error: 'canvas not found' })
@@ -720,6 +723,7 @@ describe('design tokens through the canvas write entry', () => {
       themes: ['dark'],
       tokens: [{ name: '--color-text' }],
     })
+    await store.open('no-such-canvas')
     expect(await runCanvasWrite('no-such-canvas', { type: 'create-tokens', tokens: [ink], actor: user })).toBe(
       undefined,
     )

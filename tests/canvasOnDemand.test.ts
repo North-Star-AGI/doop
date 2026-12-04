@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import type { Canvas } from '../shared/types.ts'
 
-/* CANVASES_ON_DEMAND, in the store itself: a lookup of a canvas that is not in memory throws
+/* Canvases on demand, in the store itself: a lookup of a canvas that is not in memory throws
    rather than answering "no such canvas", and a canvas with no row still answers none. The
    route side is canvasOnDemand.server.test.ts. */
 
@@ -17,7 +17,6 @@ const { CanvasNotLoadedError, store } = await import('../server/store.ts')
 const { transaction } = await import('../server/journal.ts')
 
 it('throws on a lookup of a canvas nothing opened, and answers none for one with no row', async () => {
-  store.loadOnDemand()
   expect(() => store.getCanvas('kept')).toThrow(CanvasNotLoadedError)
 
   expect((await store.open('kept'))?.name).toBe('Kept')
@@ -38,7 +37,6 @@ it('throws on a lookup of a canvas nothing opened, and answers none for one with
 })
 
 it('does not take in a canvas deleted while an open was reading it', async () => {
-  store.loadOnDemand()
   const opening = store.open('kept-deleted')
   transaction(() => store.deleteCanvas('kept-deleted'))
   expect(await opening).toBeUndefined()
@@ -46,7 +44,6 @@ it('does not take in a canvas deleted while an open was reading it', async () =>
 })
 
 it('asks again on the next open for a library it could not read', async () => {
-  store.loadOnDemand()
   let unread = new Set(['library'])
   let asked = 0
   store.setContentReach(

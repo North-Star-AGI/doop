@@ -62,7 +62,7 @@ export class GuideLimitError extends Error {
 }
 
 /** A canvas was looked up (`getCanvas`) that is not in memory: its entry point did not
- *  `await store.open` it first (CANVASES_ON_DEMAND). Thrown rather than answering "no such
+ *  `await store.open` it first. Thrown rather than answering "no such
  *  canvas", as an unloaded frame's html throws `FrameHtmlNotLoadedError`. */
 export class CanvasNotLoadedError extends Error {
   readonly canvasId: string
@@ -143,22 +143,21 @@ interface KeptPerCanvas {
  * is theirs. The copies (duplicateCanvas, duplicatePage) are the exception:
  * they are durable before memory changes, and are not undone.
  *
- * Every canvas and frame is in memory except frame HTML, which is most of
- * the data: boot leaves it out and it is read per page when something needs
- * it (frameHtml.ts). Entry points (a REST route, the room join, an MCP tool,
+ * A canvas in memory holds its frames but not their HTML, which is most of
+ * the data: a read of the canvas leaves it out and it is read per page when
+ * something needs it (frameHtml.ts). Entry points (a REST route, the room join, an MCP tool,
  * an agent run, a job) await `loadPages` for the pages they work on, or
  * `load` for the whole canvas; everything past them reads the store
  * synchronously as before. `evictIdle` drops the HTML of a page nobody has
  * used for a while, never one that is held, in use or waiting on a write.
- * Components' earlier revisions are left out at boot too, and read per canvas
- * when something needs them (`loadRevisions`).
+ * Components' earlier revisions are left out too, and read per canvas when
+ * something needs them (`loadRevisions`).
  *
- * With CANVASES_ON_DEMAND a whole canvas leaves memory too, once nothing has used
- * it for `CANVAS_IDLE_MS` (`evictIdle`), and the next `open` of it reads it again from
- * the database. Entry points open the canvas they work on (`open`, `openFrame`, or any
- * load, which opens first); a `getCanvas` of one that is not in memory then throws
- * `CanvasNotLoadedError` instead of answering "no such canvas". Boot then reads no canvas.
- * Off, boot has read every canvas and nothing leaves.
+ * A whole canvas leaves memory too, once nothing has used it for `CANVAS_IDLE_MS`
+ * (`evictIdle`), and the next `open` of it reads it again from the database. Entry points
+ * open the canvas they work on (`open`, `openFrame`, or any load, which opens first); a
+ * `getCanvas` of one that is not in memory throws `CanvasNotLoadedError` instead of
+ * answering "no such canvas". Boot reads no canvas.
  */
 /** Set a definition's `renderRev` as it is saved: where it stood when this state renders
  *  what the one it replaces did, else this revision. Decided here, the one place every
@@ -172,13 +171,11 @@ function markRenderRev(def: ComponentDef, replaced: ComponentDef | undefined) {
 
 class Store {
   canvases = new Map<string, Canvas>()
-  /** CANVASES_ON_DEMAND (`loadOnDemand`) */
-  private onDemand = false
-  /** on demand: canvases opened or made -> when last opened; what the idle drop looks at */
+  /** canvases opened or made -> when last opened; what the idle drop looks at */
   private canvasUsed = new Map<string, number>()
   /** reads of canvases not in memory, so a second open waits for the first */
   private opening = new Map<string, Promise<Canvas | undefined>>()
-  /** on demand: canvases known to have no row (deleted here, or an open found none) -> when,
+  /** canvases known to have no row (deleted here, or an open found none) -> when,
    *  so a lookup of one answers "none" rather than throwing; forgotten once idle */
   private absent = new Map<string, number>()
   /** is anyone connected to the canvas's room, whatever page they look at (wired by index.ts) */
@@ -324,11 +321,6 @@ class Store {
     else this.pagesUsed.delete(c.id)
   }
 
-  /** CANVASES_ON_DEMAND: canvases leave memory once idle, and a lookup of one not in memory throws. */
-  loadOnDemand() {
-    this.onDemand = true
-  }
-
   setRoomOpen(check: (canvasId: string) => boolean) {
     this.roomOpen = check
   }
@@ -351,15 +343,13 @@ class Store {
   /** The frame, its canvas opened (`open`): for an entry point that names a frame alone.
    *  Undefined when there is no such frame. */
   async openFrame(frameId: string): Promise<Frame | undefined> {
-    const canvasId = this.frameIndex.get(frameId) ?? (this.onDemand ? await persist.frameCanvasId(frameId) : undefined)
+    const canvasId = this.frameIndex.get(frameId) ?? (await persist.frameCanvasId(frameId))
     if (!canvasId || !(await this.open(canvasId))) return undefined
     return this.getFrame(frameId)
   }
 
-  /** On demand: read a canvas that is not in memory, once however many ask. Off, every canvas
-   *  is in memory from boot, and one that is not does not exist. */
+  /** Read a canvas that is not in memory, once however many ask. */
   private readIn(canvasId: string): Promise<Canvas | undefined> {
-    if (!this.onDemand) return Promise.resolve(undefined)
     let reading = this.opening.get(canvasId)
     if (!reading) {
       /* asked again: a row may have been made since the last open found none */
@@ -385,14 +375,13 @@ class Store {
     return reading
   }
 
-  /** On demand: the canvas counts as used now, for the idle drop. */
+  /** The canvas counts as used now, for the idle drop. */
   private useCanvas(canvasId: string, at = Date.now()) {
-    if (this.onDemand) this.canvasUsed.set(canvasId, at)
+    this.canvasUsed.set(canvasId, at)
   }
 
-  /** On demand: a canvas with no row, so a lookup of it answers "none". */
+  /** A canvas with no row, so a lookup of it answers "none". */
   private noteAbsent(canvasId: string) {
-    if (!this.onDemand) return
     this.absent.delete(canvasId)
     this.absent.set(canvasId, Date.now())
     const oldest = this.absent.keys().next()
@@ -448,11 +437,11 @@ class Store {
   }
 
   /** What other modules keep in memory for the canvas while it is open (`keepPerCanvas`), read
-   *  the first time and shared by concurrent calls, and on demand the canvases it reaches into
+   *  the first time and shared by concurrent calls, and the canvases it reaches into
    *  that left memory (`loadReach`). Every entry point that can reach a canvas
    *  awaits this (or a frame load, which does) before reading the store synchronously. */
   loadContent(canvasId: string): Promise<void> {
-    if (this.onDemand && !this.canvases.has(canvasId))
+    if (!this.canvases.has(canvasId))
       return this.readIn(canvasId).then((read) => (read ? this.loadContent(canvasId) : undefined))
     this.useCanvas(canvasId)
     const content = this.loadOwnContent(canvasId)
@@ -487,8 +476,8 @@ class Store {
   }
 
   private loadOwnContent(canvasId: string): Promise<void> {
-    /* only on demand can what a canvas reaches into have left memory */
-    if (!this.onDemand || this.reachLoaded.has(canvasId)) return DONE
+    /* what a canvas reaches into may have left memory: read again when it opens */
+    if (this.reachLoaded.has(canvasId)) return DONE
     const canvas = this.canvases.get(canvasId)
     return canvas ? this.loadReach(canvas) : DONE
   }
@@ -506,7 +495,6 @@ class Store {
    */
   async loadOthers(canvasIds: Iterable<string>, { tolerant }: { tolerant: boolean }): Promise<Set<string>> {
     const unavailable = new Set<string>()
-    if (!this.onDemand) return unavailable
     const ids = [...new Set(canvasIds)]
     /* asked for counts as used, so one already in memory stays while its reader works */
     for (const id of ids) if (this.canvases.has(id)) this.useCanvas(id)
@@ -821,7 +809,7 @@ class Store {
       if (!left.length) this.holds.delete(canvasId)
       const used = this.pagesUsed.get(canvasId)
       const canvas = this.canvases.get(canvasId)
-      /* on demand: the canvas was in use until now, so its idle wait starts here */
+      /* the canvas was in use until now, so its idle wait starts here */
       if (canvas && this.canvasUsed.has(canvasId)) this.useCanvas(canvasId)
       if (!used || !canvas) return
       this.touchPages(
@@ -909,11 +897,11 @@ class Store {
     this.evictRevisions(idleMs, now)
     for (const kept of this.keptPerCanvas)
       kept.evict((canvasId, usedAt) => now - usedAt >= idleMs && this.idleCanvas(canvasId))
-    if (this.onDemand) this.dropIdleCanvases(idleMs, now)
+    this.dropIdleCanvases(idleMs, now)
     return evicted
   }
 
-  /** On demand: drop the canvases nothing has opened for `idleMs` that nothing has open now (no
+  /** Drop the canvases nothing has opened for `idleMs` that nothing has open now (no
    *  page in memory, nothing loading, holding or using it, nobody in its room), with every write
    *  of theirs stored, and that no canvas still in use takes components from. Canvases kept in
    *  The next `open` reads a dropped one again. */
@@ -1443,12 +1431,12 @@ class Store {
     return true
   }
 
-  /** The canvas, from memory. Undefined when it does not exist; on demand, a canvas that is not in
-   *  memory throws `CanvasNotLoadedError` unless it is known to have no row: its entry point did not
+  /** The canvas, from memory. Undefined when it does not exist; a canvas that is not in memory
+   *  throws `CanvasNotLoadedError` unless it is known to have no row: its entry point did not
    *  `open` it. */
   getCanvas(id: string): Canvas | undefined {
     const canvas = this.canvases.get(id)
-    if (canvas || !this.onDemand || this.absent.has(id)) return canvas
+    if (canvas || this.absent.has(id)) return canvas
     throw new CanvasNotLoadedError(id)
   }
 
@@ -1458,7 +1446,7 @@ class Store {
     return this.canvases.get(id)
   }
 
-  /** Remove a canvas and its frames from memory + database. On demand, one not in memory is noted
+  /** Remove a canvas and its frames from memory + database. One not in memory is noted
    *  as having no row, so a read of it already in flight is not taken in (`readIn`). */
   deleteCanvas(id: string): Canvas | undefined {
     const c = this.canvases.get(id)

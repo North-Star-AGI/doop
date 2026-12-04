@@ -296,7 +296,7 @@ export async function listedCanvasesFor(userId: string): Promise<{ meta: CanvasM
       return [[access.id, { name, updatedAt, frameCount: frames.length, previewFrameId: store.previewFrameOf(canvas) }]]
     }),
   )
-  /* a canvas not in memory (CANVASES_ON_DEMAND) has its frames counted, and its preview picked, from their rows */
+  /* a canvas not in memory has its frames counted, and its preview picked, from their rows */
   const stored = await readListedFrames(rows.filter(({ access }) => !held.has(access.id)))
   const listed = rows.map(({ access, ...row }) => {
     const copy = held.get(access.id)

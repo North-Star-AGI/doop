@@ -362,11 +362,8 @@ const schema = {
   DESCRIBE_PER_CANVAS_PER_DAY: nonNegativeInt({ default: 200 }),
   DESCRIBE_CONCURRENCY: perMinute({ default: 2 }),
   DESCRIBE_RETRY_MS: nonNegativeInt({ default: 30_000 }),
-  /* how long a canvas nobody uses keeps its frame HTML in memory (store.ts) */
+  /* how long a canvas nobody uses keeps its frame HTML, then itself, in memory (store.ts) */
   CANVAS_IDLE_MS: nonNegativeInt({ default: 10 * 60_000 }),
-  /* a canvas leaves memory once idle, and is read again by the next `store.open` of it; a lookup
-     of one not in memory throws (store.ts). Off while boot still loads every canvas */
-  CANVASES_ON_DEMAND: bool({ default: false }),
   /* how often the server logs its memory and what it has loaded (server/memoryLog.ts); 0 never,
      the default outside production */
   MEMORY_LOG_MS: nonNegativeInt({ default: 5 * 60_000, devDefault: 0 }),

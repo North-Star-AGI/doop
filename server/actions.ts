@@ -539,7 +539,7 @@ function takeTasks(canvasId: string, read: { tasks: AgentTask[]; feedback: TaskF
  *  up is saved again from memory, which is its only copy, and the canvas waits for it. */
 function evictTasks(idle: (canvasId: string, usedAt: number) => boolean) {
   for (const [canvasId, usedAt] of tasksUsed) {
-    /* a canvas deleted, or dropped from memory (CANVASES_ON_DEMAND), lets its tasks go */
+    /* a canvas deleted, or dropped from memory, lets its tasks go */
     const open = !!store.canvasIfLoaded(canvasId)
     if (open && !idle(canvasId, usedAt)) continue
     if (open && persist.taskWritesPending(canvasId)) {

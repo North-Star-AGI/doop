@@ -3,7 +3,7 @@ import type { drizzle as pgliteDrizzle } from 'drizzle-orm/pglite'
 import { db } from '../server/db/index.ts'
 import type { ComponentDef } from '../shared/components.ts'
 
-/* Boot keeps every canvas and frame in memory but not frame HTML, which
+/* A canvas read into memory keeps its frames but not frame HTML, which
    loads per page (store.loadPages) and is dropped again when the page goes
    idle (store.evictIdle). */
 vi.mock('../server/db/index.ts', async () => {
@@ -34,8 +34,7 @@ async function bootedCanvas(name: string) {
   const second = store.createFrame(canvas.id, { name: 'Second', html: '<p>second</p>' }, 'owner')!
   await persist.saveFrameNow(first)
   await persist.saveFrameNow(second)
-  const { canvases } = await persist.hydrate()
-  store.init(canvases.filter((c) => c.id === canvas.id))
+  store.init([(await persist.readCanvas(canvas.id))!])
   return { canvasId: canvas.id, firstId: first.id, secondId: second.id }
 }
 
@@ -94,10 +93,11 @@ it('drops an idle canvas, but not one held, in use or waiting on a write', async
 
   store.evictIdle(HOUR / 2, at(4))
   expect(store.isLoaded(canvasId)).toBe(false)
-  expect(htmlLoaded(store.getFrame(firstId)!)).toBe(false)
-  expect(store.getFrame(firstId)!.x).toBe(40)
+  /* the canvas left memory with its pages, and is read again with what was written */
+  expect(store.canvasIfLoaded(canvasId)).toBeUndefined()
 
   await store.load(canvasId)
+  expect(store.getFrame(firstId)!.x).toBe(40)
   expect(store.getFrame(firstId)!.html).toBe('<p>first</p>')
 })
 
@@ -165,9 +165,9 @@ async function bootedPages(name: string) {
   const main = store.createFrame(canvas.id, { name: 'Main', pageId: second.id, html: '<p>main</p>' }, 'owner')!
   for (const frame of [onHome, onSecond, main]) await persist.saveFrameNow(frame)
   persist.saveCanvas(store.getCanvas(canvas.id)!)
-  const stored = async () => (await persist.hydrate()).canvases.filter((c) => c.id === canvas.id)
-  await expect.poll(async () => (await stored())[0]?.pages?.length).toBe(2)
-  store.init(await stored())
+  const stored = () => persist.readCanvas(canvas.id)
+  await expect.poll(async () => (await stored())?.pages?.length).toBe(2)
+  store.init([(await stored())!])
   store.getCanvas(canvas.id)!.components = [{ id: 'kit', mainFrameId: main.id } as ComponentDef]
   return { canvasId: canvas.id, home: home.id, second: second.id, onHome, onSecond, main }
 }
@@ -211,7 +211,7 @@ it('drops idle pages one by one, never one someone is looking at', async () => {
   store.evictIdle(HOUR / 2, at(1.25))
   expect(store.isPageLoaded(canvasId, home)).toBe(true)
   store.evictIdle(HOUR / 2, at(2))
-  expect(htmlLoaded(store.getFrame(onHome.id)!)).toBe(false)
+  expect(store.isPageLoaded(canvasId, home)).toBe(false)
 
   await store.loadPages(canvasId, [second])
   expect(store.getFrame(onSecond.id)!.html).toBe('<p>2</p>')

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest'
 import type { Canvas, Frame } from '../shared/types.ts'
 import { Client, startServer, type Server } from './harness.ts'
 
-/* CANVASES_ON_DEMAND: a canvas nothing uses leaves the server's memory, and the next route that
+/* Canvases on demand: a canvas nothing uses leaves the server's memory, and the next route that
    names it reads it again from the database (store.open in the REST load middleware). A short
    CANVAS_IDLE_MS, so the sweep runs every second. */
 
@@ -14,7 +14,7 @@ let frame: Frame
 let atBoot: number
 
 beforeAll(async () => {
-  server = await startServer({ CANVAS_IDLE_MS: '1000', CANVASES_ON_DEMAND: 'true' })
+  server = await startServer({ CANVAS_IDLE_MS: '1000' })
   atBoot = await inMemory()
   owner = await new Client(server).signUp('ondemand@test.dev', 'On Demand')
   canvas = await (await owner.post('/api/canvases', { name: 'On demand' })).json()
@@ -134,7 +134,7 @@ it('reads a dropped library again when a canvas of its workspace opens, and the 
 
 it('boots with no canvas in memory, and opens one when asked', async () => {
   await server.stop({ keepData: true })
-  server = await startServer({ CANVAS_IDLE_MS: '1000', CANVASES_ON_DEMAND: 'true' }, server.dataDir)
+  server = await startServer({ CANVAS_IDLE_MS: '1000' }, server.dataDir)
   owner = new Client(server)
   const signedIn = await owner.post('/api/auth/sign-in/email', {
     email: 'ondemand@test.dev',

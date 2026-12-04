@@ -241,16 +241,14 @@ initAuth()
 await syncAdmins() // ADMIN_EMAILS -> user.role, for accounts that already exist
 await hydrateCustomAgents() // before the logs: an interrupted claim is told apart by its agent's name
 await hydrateSkills()
-/* on demand, boot reads no canvas: each is read when something opens it (store.open) */
-const atBoot = env.CANVASES_ON_DEMAND ? 'none' : 'all'
-let data = await persist.hydrate(atBoot)
+/* boot reads no canvas: each is read when something opens it (store.open), and leaves memory
+   again once idle */
+let data = await persist.hydrate()
 /* a first run: no canvas anywhere, so the pre-DB store.json is imported, or the welcome canvas made */
-const firstRun = env.CANVASES_ON_DEMAND ? !(await persist.anyCanvas()) : data.canvases.length === 0
+const firstRun = !(await persist.anyCanvas())
 const imported = firstRun && (await persist.importLegacyJson()) !== null
-if (imported) data = await persist.hydrate(atBoot)
+if (imported) data = await persist.hydrate()
 store.init(data.canvases)
-/* a canvas leaves memory once idle and is read again when opened (store.open); off, every canvas stays */
-if (env.CANVASES_ON_DEMAND) store.loadOnDemand()
 /* reading a canvas's components reaches into its libraries and the canvases its linked
    components come from: read into memory with it */
 store.setContentReach(contentReachOf, openWorkspaceLibraries)
@@ -1506,7 +1504,7 @@ function withComposedFrames(body: unknown, depth = 0): unknown {
    opening and editing one page of a large canvas never reads the others.
    Behind the session gate, so only a signed-in request can bring a canvas
    into memory. Every load opens the canvas first (store.open), reading it from
-   the database when it is not in memory (CANVASES_ON_DEMAND). */
+   the database when it is not in memory. */
 /** What a route reads: loaded before it runs, and held (`scope`, worked out once it is
  *  loaded) until its response is done. A route that reads no frame HTML holds the canvas and
  *  none of its pages (`NO_PAGES`), so it stays in memory however long the route waits. */

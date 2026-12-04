@@ -267,8 +267,8 @@ function tick() {
   }
 }
 
-/** The job a turn was for is over: its canvas was deleted, or it was finished meanwhile. With
- *  CANVASES_ON_DEMAND, a canvas a job holds nothing of (a changed main) can also leave memory with
+/** The job a turn was for is over: its canvas was deleted, or it was finished meanwhile. A
+ *  canvas a job holds nothing of (a changed main) can also leave memory with
  *  its frames: they are rendered from their components when next read, so there is nothing left
  *  to do either. A job that works on the whole canvas holds it, so that one stays. */
 function gone(job: Job): boolean {

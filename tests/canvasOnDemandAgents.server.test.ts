@@ -4,7 +4,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { Canvas, Frame } from '../shared/types.ts'
 import { Client, startServer, type Server } from './harness.ts'
 
-/* CANVASES_ON_DEMAND, for agents: a canvas nothing uses leaves the server's memory, and an MCP call
+/* Canvases on demand, for agents: a canvas nothing uses leaves the server's memory, and an MCP call
    that names it, or names only one of its frames, reads it again (toolLoads.ts, store.openFrame).
    Its decisions are read when it opens, not at boot. A short CANVAS_IDLE_MS, so the sweep runs
    every second. canvasOnDemand.server.test.ts covers the routes. */
@@ -17,7 +17,7 @@ let frame: Frame
 let atBoot: number
 
 beforeAll(async () => {
-  server = await startServer({ CANVAS_IDLE_MS: '1000', CANVASES_ON_DEMAND: 'true' })
+  server = await startServer({ CANVAS_IDLE_MS: '1000' })
   atBoot = await inMemory()
   const owner = await new Client(server).signUp('ondemand-agent@test.dev', 'On Demand')
   canvas = await (await owner.post('/api/canvases', { name: 'Agent canvas' })).json()

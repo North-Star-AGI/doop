@@ -85,10 +85,15 @@ async function save(canvasId: string, component: ComponentDef, historyWhole = tr
   await persist.pendingComponentWrites()
 }
 
+/** The canvas as a boot and then an open of it leave it (store.open): without its revisions. */
+async function booted(canvasId: string): Promise<Canvas | undefined> {
+  await persist.hydrate()
+  return persist.readCanvas(canvasId)
+}
+
 /** A canvas's components as a boot and then a read of its revisions leave them (store.loadRevisions). */
 async function loaded(canvasId: string): Promise<ComponentDef[]> {
-  const { canvases } = await persist.hydrate()
-  const defs = canvases.find((candidate) => candidate.id === canvasId)?.components ?? []
+  const defs = (await booted(canvasId))?.components ?? []
   const read = await persist.readComponentRevisions(canvasId)
   return defs.map((component) => ({ ...component, history: read.get(component.id) ?? [] }))
 }
@@ -206,10 +211,9 @@ describe('component revisions', () => {
     for (let step = 0; step < 3; step++) current = next(current)
     await save(canvasId, current)
     /* a boot: the rows stay, and memory's history is empty until something reads them */
-    const { canvases } = await persist.hydrate()
-    const [booted] = canvases.find((candidate) => candidate.id === canvasId)?.components ?? []
-    expect(booted!.history).toEqual([])
-    await save(canvasId, next(booted!), false)
+    const [component] = (await booted(canvasId))?.components ?? []
+    expect(component!.history).toEqual([])
+    await save(canvasId, next(component!), false)
     expect((await revisions(canvasId)).map((row) => row.rev)).toEqual([1, 2, 3, 4])
     const [read] = await loaded(canvasId)
     expect(read!.history.map((entry) => entry.rev)).toEqual([1, 2, 3, 4])
@@ -273,8 +277,8 @@ describe('the store reading a canvas’s revisions when needed', () => {
     for (let step = 0; step < 3; step++) current = next(current)
     await save(canvasId, current)
     /* a boot: the canvas in memory without its revisions */
-    const booted = (await persist.hydrate()).canvases.find((candidate) => candidate.id === canvasId)!
-    store.init([booted])
+    const canvas = (await booted(canvasId))!
+    store.init([canvas])
     const revs = () => store.getComponents(canvasId)[0]!.history.map((entry) => entry.rev)
     expect(revs()).toEqual([])
 
@@ -282,7 +286,7 @@ describe('the store reading a canvas’s revisions when needed', () => {
     expect(store.loadRevisions(canvasId)).toBe(reading)
     /* a save lands while the read is in flight, carrying only what it added */
     const added = next(store.getComponents(canvasId)[0]!)
-    booted.components![0] = added
+    canvas.components![0] = added
     await save(canvasId, added, false)
     await reading
     expect(revs()).toEqual([1, 2, 3, 4])

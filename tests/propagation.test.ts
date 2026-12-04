@@ -2,6 +2,8 @@ import { activityOf, saveActivity } from './support/activityLog.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../server/db/persist.ts', () => ({
+  canvasWritesPending: () => false,
+  forgetRevisionsFiled: () => {},
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},

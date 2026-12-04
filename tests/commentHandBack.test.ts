@@ -14,6 +14,7 @@ vi.mock('../server/db/index.ts', async () => {
 
 const persist = await import('../server/db/persist.ts')
 const actions = await import('../server/actions.ts')
+const { store } = await import('../server/store.ts')
 const { DEFAULT_ROLE_ID, roleName } = await import('../shared/agents.ts')
 
 const AGENT = roleName(DEFAULT_ROLE_ID)
@@ -52,6 +53,8 @@ it('keeps a handed-back request out of the agent queue after a reload', async ()
     decisions: new Map(),
     proposals: new Map(),
   })
+  /* opened first, as its entry point would: it has no row, so it is no canvas */
+  await store.open(CANVAS)
   actions.setComments(CANVAS, [request])
   expect(actions.handBackComment('q1', AGENT)?.forAgent).toBeUndefined()
   await persist.saveCommentNow((await actions.comment('q1'))!)
@@ -65,7 +68,6 @@ it('keeps a handed-back request out of the agent queue after a reload', async ()
 })
 
 it('reads a canvas’s comments for a caller that never loaded them', async () => {
-  const { store } = await import('../server/store.ts')
   vi.spyOn(store, 'getCanvas').mockReturnValue({ id: 'canvas-2', name: 'Cold', createdAt: 0, updatedAt: 0, frames: [] })
   const note: ElementComment = {
     id: 'n1',
