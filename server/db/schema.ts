@@ -582,6 +582,8 @@ export const assets = pgTable(
     /** Fixed before the first attempt; null payer means server credentials. */
     describePayerId: text('describe_payer_id'),
     describeProvider: text('describe_provider'),
+    /** why the image was left undescribed for good (`DescribeSkip`); null while it may still be */
+    describeSkipped: text('describe_skipped'),
   },
   (t) => [index('assets_canvas_idx').on(t.canvasId)],
 )

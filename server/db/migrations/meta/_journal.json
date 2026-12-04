@@ -505,6 +505,13 @@
       "when": 1796693736675,
       "tag": "0072_canvas_previews",
       "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "7",
+      "when": 1796696237841,
+      "tag": "0073_describe_skipped",
+      "breakpoints": true
     }
   ]
 }

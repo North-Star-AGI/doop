@@ -50,6 +50,8 @@ const LATER_UNDO = [
   /* 0072's columns */
   'ALTER TABLE "canvases" DROP COLUMN "thumbnail_frame_id"',
   'ALTER TABLE "canvases" DROP COLUMN "preview_frame_id"',
+  /* 0073: why an image stays undescribed */
+  'ALTER TABLE "assets" DROP COLUMN "describe_skipped"',
 ]
 
 const HOUR = 60 * 60 * 1000
