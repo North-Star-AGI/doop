@@ -18,8 +18,9 @@ import {
   notExists,
   notInArray,
   sql,
+  type SQL,
 } from 'drizzle-orm'
-import type { PgTable } from 'drizzle-orm/pg-core'
+import type { AnyPgColumn, PgTable } from 'drizzle-orm/pg-core'
 import { db, type Db } from './index.ts'
 import * as t from './schema.ts'
 import { extractAssetIds } from '../assets.ts'
@@ -2283,18 +2284,27 @@ const LOG_CAP = 100
 /* every column but the retired inline history, which is most of the table's bytes */
 const { legacyHistory: _legacyHistory, ...componentColumns } = getTableColumns(t.components)
 
-export async function hydrate(): Promise<Hydrated> {
-  const [canvases, legacyCommentSelectors] = await Promise.all([readCanvases(), bootComments()])
+/** What boot reads. `'none'` (CANVASES_ON_DEMAND): no canvas; each is read when something opens it
+ *  (`store.open`). */
+export async function hydrate(canvases: 'all' | 'none' = 'all'): Promise<Hydrated> {
+  const [read, legacyCommentSelectors] = await Promise.all([readCanvases(canvases), bootComments()])
   /* earlier revisions are read per canvas when something needs them (store.loadRevisions) */
   revisionsFiled.clear()
-  return { canvases, legacyCommentSelectors }
+  return { canvases: read, legacyCommentSelectors }
+}
+
+/** Has the database any canvas at all? What boot asks before it seeds or imports, when it has not
+ *  read every canvas. */
+export async function anyCanvas(): Promise<boolean> {
+  const [row] = await db.select({ id: t.canvases.id }).from(t.canvases).limit(1)
+  return row !== undefined
 }
 
 /** One canvas as boot reads every canvas (`hydrate`): its row, its frames without their HTML,
  *  members, components, tokens, guidelines and references. Undefined when it has no row. What
  *  `store.open` reads for a canvas that is not in memory. */
 export async function readCanvas(canvasId: string): Promise<Canvas | undefined> {
-  const [canvas] = await readCanvases(canvasId)
+  const [canvas] = await readCanvases({ id: canvasId })
   return canvas
 }
 
@@ -2316,44 +2326,43 @@ export function canvasWritesPending(canvas: Canvas): boolean {
   return componentWritePending(canvas.id) || canvas.frames.some((frame) => frameWritePending(frame.id))
 }
 
-/** Every canvas, or the one named, with what boot reads for each. */
-async function readCanvases(canvasId?: string): Promise<Canvas[]> {
+/** The rows of a table whose canvas id column is `column` that belong to the canvases `which` names:
+ *  every canvas, or one. */
+function ofCanvases(which: Exclude<CanvasesRead, 'none'>, column: AnyPgColumn): SQL | undefined {
+  return which === 'all' ? undefined : eq(column, which.id)
+}
+
+type CanvasesRead = 'all' | 'none' | { id: string }
+
+/** Every canvas, none, or the one named, with what boot reads for each. */
+async function readCanvases(which: CanvasesRead): Promise<Canvas[]> {
+  if (which === 'none') return []
   const [canvasRows, frameRows, guidelineRows, componentRows, tokenRows, referenceRows, memberRows] = await Promise.all(
     [
-      db
-        .select()
-        .from(t.canvases)
-        .where(canvasId === undefined ? undefined : eq(t.canvases.id, canvasId)),
+      db.select().from(t.canvases).where(ofCanvases(which, t.canvases.id)),
       /* every column but html: frame HTML is most of the database and loads
          per canvas when something needs it (store.load) */
-      db
-        .select(frameMetaColumns)
-        .from(t.frames)
-        .where(canvasId === undefined ? undefined : eq(t.frames.canvasId, canvasId)),
-      db
-        .select()
-        .from(t.guidelines)
-        .where(canvasId === undefined ? undefined : eq(t.guidelines.canvasId, canvasId))
-        .orderBy(t.guidelines.name),
+      db.select(frameMetaColumns).from(t.frames).where(ofCanvases(which, t.frames.canvasId)),
+      db.select().from(t.guidelines).where(ofCanvases(which, t.guidelines.canvasId)).orderBy(t.guidelines.name),
       db
         .select(componentColumns)
         .from(t.components)
-        .where(canvasId === undefined ? undefined : eq(t.components.canvasId, canvasId))
+        .where(ofCanvases(which, t.components.canvasId))
         .orderBy(t.components.name),
       db
         .select()
         .from(t.designTokens)
-        .where(canvasId === undefined ? undefined : eq(t.designTokens.canvasId, canvasId))
+        .where(ofCanvases(which, t.designTokens.canvasId))
         .orderBy(t.designTokens.order, t.designTokens.name),
       db
         .select()
         .from(t.memoryReferences)
-        .where(canvasId === undefined ? undefined : eq(t.memoryReferences.canvasId, canvasId))
+        .where(ofCanvases(which, t.memoryReferences.canvasId))
         .orderBy(desc(t.memoryReferences.pinnedAt)),
       db
         .select()
         .from(t.canvasMembers)
-        .where(canvasId === undefined ? undefined : eq(t.canvasMembers.canvasId, canvasId))
+        .where(ofCanvases(which, t.canvasMembers.canvasId))
         .orderBy(t.canvasMembers.addedAt),
     ],
   )

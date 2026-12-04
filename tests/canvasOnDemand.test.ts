@@ -14,6 +14,7 @@ vi.mock('../server/db/persist.ts', () => ({
 vi.mock('../server/db/index.ts', () => ({ db: {} }))
 
 const { CanvasNotLoadedError, store } = await import('../server/store.ts')
+const { transaction } = await import('../server/journal.ts')
 
 it('throws on a lookup of a canvas nothing opened, and answers none for one with no row', async () => {
   store.loadOnDemand()
@@ -34,6 +35,14 @@ it('throws on a lookup of a canvas nothing opened, and answers none for one with
   expect(await store.loadOthers(['kept', 'missing'], { tolerant: false })).toEqual(new Set())
   expect(store.componentsIfLoaded('kept')).toEqual([])
   expect(store.componentsIfLoaded('missing')).toBeUndefined()
+})
+
+it('does not take in a canvas deleted while an open was reading it', async () => {
+  store.loadOnDemand()
+  const opening = store.open('kept-deleted')
+  transaction(() => store.deleteCanvas('kept-deleted'))
+  expect(await opening).toBeUndefined()
+  expect(store.getCanvas('kept-deleted')).toBeUndefined()
 })
 
 it('asks again on the next open for a library it could not read', async () => {

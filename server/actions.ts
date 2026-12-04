@@ -973,7 +973,8 @@ async function canvasComments(canvasId: string): Promise<ElementComment[]> {
   return loadedComments(canvasId)
 }
 
-/** A comment by its id alone, its canvas's comments read first when they are not in memory. */
+/** A comment by its id alone, its canvas opened and its comments read first when they are not in
+ *  memory. */
 async function locateComment(commentId: string): Promise<ElementComment | undefined> {
   const loaded = loadedComment(commentId)
   if (loaded) {
@@ -1243,7 +1244,8 @@ export async function backfillElementIds(
   for (const [commentId, selector] of legacy) {
     /* its canvas's comments are read for it, and dropped again once the canvas is idle */
     const comment = await locateComment(commentId)
-    if (!comment?.frameId || !store.getFrame(comment.frameId)) continue
+    /* whether its frame is still there is asked below, as its canvas opens (`store.loadFrame`) */
+    if (!comment?.frameId) continue
     const list = byFrame.get(comment.frameId) ?? []
     list.push({ comment, selector })
     byFrame.set(comment.frameId, list)
@@ -3375,6 +3377,8 @@ export async function deleteCanvas(canvasId: string): Promise<boolean> {
 /** A canvas whose row is deleted already: the copy this server holds goes, and its viewers are told
  *  to leave. False when the server does not hold it. */
 export const dropCanvas = atomic(function dropCanvas(canvasId: string): boolean {
+  /* one not in memory (never opened since boot, or left idle) has no copy here, and is not taken in
+     by an open that was reading it */
   const c = store.deleteCanvas(canvasId)
   forgetLibrary(canvasId)
   if (!c) return false

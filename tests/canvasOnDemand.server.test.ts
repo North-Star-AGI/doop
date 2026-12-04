@@ -10,7 +10,7 @@ let server: Server
 let owner: Client
 let canvas: Canvas
 let frame: Frame
-/** canvases boot read (the template's welcome canvas): never opened, so never dropped */
+/** canvases boot read: none, on demand */
 let atBoot: number
 
 beforeAll(async () => {
@@ -130,4 +130,26 @@ it('reads a dropped library again when a canvas of its workspace opens, and the 
     usedBy: number
   }[]
   expect(libraries).toEqual([expect.objectContaining({ id: libraryId, usedBy: 1 })])
+}, 120_000)
+
+it('boots with no canvas in memory, and opens one when asked', async () => {
+  await server.stop({ keepData: true })
+  server = await startServer({ CANVAS_IDLE_MS: '1000', CANVASES_ON_DEMAND: 'true' }, server.dataDir)
+  owner = new Client(server)
+  const signedIn = await owner.post('/api/auth/sign-in/email', {
+    email: 'ondemand@test.dev',
+    password: 'password12345',
+  })
+  expect(signedIn.status).toBe(200)
+
+  /* boot read no canvas, and made no second welcome canvas */
+  expect(await inMemory()).toBe(0)
+  expect(await server.sql(`select id from canvases where name = 'Welcome Canvas'`)).toHaveLength(1)
+
+  /* a route opens a canvas, which leaves again, and a room joins it */
+  const read: Canvas = await (await owner.get(`/api/canvases/${canvas.id}`)).json()
+  expect(read.frames.find((f) => f.id === frame.id)?.html).toBe('<p>edited card</p>')
+  expect(await inMemory()).toBe(1)
+  await expect.poll(inMemory, { timeout: 15_000, interval: 250 }).toBe(0)
+  expect(await owner.joinWs(canvas.id)).toEqual({ kind: 'init' })
 }, 120_000)

@@ -241,10 +241,13 @@ initAuth()
 await syncAdmins() // ADMIN_EMAILS -> user.role, for accounts that already exist
 await hydrateCustomAgents() // before the logs: an interrupted claim is told apart by its agent's name
 await hydrateSkills()
-let data = await persist.hydrate()
-if (data.canvases.length === 0 && (await persist.importLegacyJson())) {
-  data = await persist.hydrate()
-}
+/* on demand, boot reads no canvas: each is read when something opens it (store.open) */
+const atBoot = env.CANVASES_ON_DEMAND ? 'none' : 'all'
+let data = await persist.hydrate(atBoot)
+/* a first run: no canvas anywhere, so the pre-DB store.json is imported, or the welcome canvas made */
+const firstRun = env.CANVASES_ON_DEMAND ? !(await persist.anyCanvas()) : data.canvases.length === 0
+const imported = firstRun && (await persist.importLegacyJson()) !== null
+if (imported) data = await persist.hydrate(atBoot)
 store.init(data.canvases)
 /* a canvas leaves memory once idle and is read again when opened (store.open); off, every canvas stays */
 if (env.CANVASES_ON_DEMAND) store.loadOnDemand()
@@ -262,7 +265,7 @@ billing.reportBillingConfig()
 await persist.settleInterruptedWork()
 /* a canvas's tasks, feedback, decisions and proposals are read when it opens, and let go when it is left alone */
 store.keepPerCanvas(actions.logsKeeper)
-seed()
+if (firstRun && !imported) seed()
 
 /* Never-attempted queued cards get their first pickup after boot. Interrupted
    claimed cards were failed above, so they are excluded until a human

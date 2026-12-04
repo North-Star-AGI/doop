@@ -157,8 +157,8 @@ interface KeptPerCanvas {
  * it for `CANVAS_IDLE_MS` (`evictIdle`), and the next `open` of it reads it again from
  * the database. Entry points open the canvas they work on (`open`, `openFrame`, or any
  * load, which opens first); a `getCanvas` of one that is not in memory then throws
- * `CanvasNotLoadedError` instead of answering "no such canvas". Off, boot has read every
- * canvas and nothing leaves.
+ * `CanvasNotLoadedError` instead of answering "no such canvas". Boot then reads no canvas.
+ * Off, boot has read every canvas and nothing leaves.
  */
 /** Set a definition's `renderRev` as it is saved: where it stood when this state renders
  *  what the one it replaces did, else this revision. Decided here, the one place every
@@ -692,11 +692,11 @@ class Store {
     return this.getComponents(canvasId).flatMap((def) => (def.mainFrameId ? [def.mainFrameId] : []))
   }
 
-  /** The frame with what a write to it may read in memory (`loadForFrames`);
-   *  undefined when the frame is gone. */
+  /** The frame with what a write to it may read in memory (`loadForFrames`), its canvas opened
+   *  first (`openFrame`); undefined when the frame is gone. */
   async loadFrame(frameId: string): Promise<Frame | undefined> {
-    const canvasId = this.frameIndex.get(frameId)
-    if (canvasId) await this.loadForFrames(canvasId, [frameId])
+    const frame = await this.openFrame(frameId)
+    if (frame) await this.loadForFrames(frame.canvasId, [frameId])
     return this.getFrame(frameId)
   }
 
@@ -1458,10 +1458,14 @@ class Store {
     return this.canvases.get(id)
   }
 
-  /** Remove a canvas and its frames from memory + database. */
+  /** Remove a canvas and its frames from memory + database. On demand, one not in memory is noted
+   *  as having no row, so a read of it already in flight is not taken in (`readIn`). */
   deleteCanvas(id: string): Canvas | undefined {
-    const c = this.getCanvas(id)
-    if (!c) return undefined
+    const c = this.canvases.get(id)
+    if (!c) {
+      this.noteAbsent(id)
+      return undefined
+    }
     requireBoundary('store.deleteCanvas')
     forgetStyleVersions(id)
     const used = this.pagesUsed.get(id)
