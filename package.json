@@ -22,6 +22,7 @@
     "test:clean": "node scripts/clean-test-leftovers.ts",
     "bench": "node scripts/bench/index.ts",
     "bench:canvas": "node scripts/bench-canvas/index.ts",
+    "local": "node scripts/local/index.ts",
     "knip": "knip",
     "lint": "oxlint --type-aware --deny-warnings .",
     "lint:fix": "oxlint --type-aware --deny-warnings --fix .",
