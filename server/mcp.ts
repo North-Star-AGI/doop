@@ -152,6 +152,7 @@ import type { Actor, Frame } from '../shared/types.ts'
 import { loadToolTargets } from './toolLoads.ts'
 import { registerWebhookTools } from './mcpWebhooks.ts'
 import { rateLimiter } from './rateLimit.ts'
+import { registerFolderTools } from './mcpFolders.ts'
 import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 
 /** Reaches agents whose session predates set_status (or who skipped the guide). */
@@ -546,7 +547,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     {
       title: 'List workspace folders',
       description:
-        "List the folders of the connected user's workspaces that they may open: id, name, workspace, parent folder, and their role in it (view, comment, edit or approve). A new canvas goes in a folder with create_canvas's folder_id, which needs edit or approve; what a folder holds is visible only to the people it is shared with.",
+        "List the folders of the connected user's workspaces that they may open: id, name, workspace, parent folder, and their role in it (view, comment, edit or approve). A new canvas goes in a folder with create_canvas's folder_id, which needs edit or approve, and an existing one with move_canvas; create_folder, update_folder and delete_folder add, rename and remove folders. What a folder holds is visible only to the people it is shared with.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema: {
         workspace_id: z.string().optional().describe('Only this workspace’s folders'),
@@ -1228,6 +1229,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
   )
 
   registerWebhookTools(server, { ownerId, canvasFor, noCanvas, arrive, text, err })
+  registerFolderTools(server, { ownerId, canvasFor, noCanvas, text, err })
 
   server.registerTool(
     'set_canvas_pages',

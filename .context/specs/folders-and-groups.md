@@ -100,7 +100,13 @@ workspace's Libraries pane lists each person the libraries they can open.
 - `POST /api/canvases { folderId }`, `PUT /api/canvases/:id/folder { folderId | null }`,
   `POST /api/canvases/:id/members { email, role }`, `PATCH /api/canvases/:id/members/:userId { role }`.
 - MCP: `list_folders`, `create_canvas { folder_id }`, `list_canvases` rows carry `folder_id` / `folder_name`.
-  `list_folders` is MCP-only: a resident run is scoped to its canvas (`agentToolParity.test.ts`).
+  `create_folder { name, workspace_id | parent_id }`, `update_folder { folder_id, name }` and
+  `delete_folder { folder_id }` (empty folders only) follow the folder routes' rules, and
+  `move_canvas { canvas_id, folder_id | null }` the canvas folder route's (`server/mcpFolders.ts`).
+  `delete_canvas { canvas_id, name }` is the canvas delete route's (owner or a workspace admin) and also
+  takes the canvas's exact name, so a wrong id deletes nothing. Sharing (access, grants, groups) and moving
+  a folder under another stay out of MCP. All of these are MCP-only: a resident run is scoped to its canvas
+  (`agentToolParity.test.ts`).
 
 ## UI
 

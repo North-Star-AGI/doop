@@ -252,6 +252,102 @@ describe('folders and groups', () => {
     expect(await roleOn(seller, loose)).toBe(403)
   })
 
+  it('an agent organises the workspace over MCP: folders, subfolders and where a canvas is filed', async () => {
+    const adminKey = (await (await admin.post('/api/agent-keys', { name: 'admin-agent' })).json()).secret
+    const sellerKey = (await (await seller.post('/api/agent-keys', { name: 'seller-agent' })).json()).secret
+
+    /* a top-level folder names its workspace; a subfolder is in its parent's */
+    expect((await mcpCall(marketerKey, 'create_folder', { name: 'Loose' })).isError).toBe(true)
+    const top = await mcpCall(marketerKey, 'create_folder', { name: 'Campaigns', workspace_id: workspaceId })
+    expect(top.isError, top.text).toBe(false)
+    const campaigns = JSON.parse(top.text) as { id: string; role: string; can_add_canvases: boolean }
+    expect(campaigns).toMatchObject({
+      name: 'Campaigns',
+      workspace_id: workspaceId,
+      role: 'edit',
+      can_add_canvases: true,
+    })
+    const nested = await mcpCall(marketerKey, 'create_folder', { name: 'Spring', parent_id: campaigns.id })
+    expect(nested.isError, nested.text).toBe(false)
+    const spring = JSON.parse(nested.text) as { id: string; parent_id: string }
+    expect(spring.parent_id).toBe(campaigns.id)
+    const seen = ((await (await seller.get(ws('/folders'))).json()).folders as { id: string }[]).map((f) => f.id)
+    expect(seen).toEqual(expect.arrayContaining([campaigns.id, spring.id]))
+
+    /* not under a folder the account cannot see, or may only view; not in a workspace it is not in */
+    expect((await mcpCall(marketerKey, 'create_folder', { name: 'In', parent_id: boardId })).text).toContain(
+      'no folder',
+    )
+    expect((await mcpCall(sellerKey, 'create_folder', { name: 'In', parent_id: marketingId })).text).toContain(
+      'cannot add folders there',
+    )
+    const outsiderKey = (await (await outsider.post('/api/agent-keys', { name: 'outsider-agent' })).json()).secret
+    expect((await mcpCall(outsiderKey, 'create_folder', { name: 'In', workspace_id: workspaceId })).isError).toBe(true)
+
+    /* a top-level folder is a workspace admin's to rename and delete, a subfolder its editors' */
+    expect((await mcpCall(marketerKey, 'update_folder', { folder_id: campaigns.id, name: 'Mine' })).isError).toBe(true)
+    expect((await mcpCall(sellerKey, 'update_folder', { folder_id: boardId, name: 'Mine' })).text).toContain(
+      'no folder',
+    )
+    const sorted = await mcpCall(marketerKey, 'update_folder', { folder_id: spring.id, name: 'Spring launch' })
+    expect(sorted.isError, sorted.text).toBe(false)
+    const renamed = await mcpCall(adminKey, 'update_folder', { folder_id: campaigns.id, name: 'Campaigns 2027' })
+    expect(renamed.isError, renamed.text).toBe(false)
+    expect((await mcpCall(marketerKey, 'list_folders', {})).text).toContain('Campaigns 2027')
+
+    /* a canvas moves where its mover may add canvases, and only by its owner or an admin */
+    const deck = (await (await marketer.post('/api/canvases', { name: 'Spring deck', workspaceId })).json()).id
+    expect((await mcpCall(sellerKey, 'move_canvas', { canvas_id: deck, folder_id: spring.id })).text).toContain(
+      'only the canvas owner',
+    )
+    expect((await mcpCall(marketerKey, 'move_canvas', { canvas_id: deck, folder_id: boardId })).text).toContain(
+      'no folder',
+    )
+    expect((await mcpCall(marketerKey, 'move_canvas', { canvas_id: deck, folder_id: '' })).isError).toBe(true)
+    const filed = await mcpCall(marketerKey, 'move_canvas', { canvas_id: deck, folder_id: spring.id })
+    expect(filed.isError, filed.text).toBe(false)
+    expect(JSON.parse(filed.text)).toMatchObject({ id: deck, folder_id: spring.id, folder_name: 'Spring launch' })
+    const rows = JSON.parse((await mcpCall(marketerKey, 'list_canvases', {})).text) as { id: string }[]
+    expect(rows.find((row) => row.id === deck)).toMatchObject({ folder_id: spring.id, folder_name: 'Spring launch' })
+    const own = (await (await marketer.post('/api/canvases', { name: 'Private notes' })).json()).id
+    expect((await mcpCall(marketerKey, 'move_canvas', { canvas_id: own, folder_id: spring.id })).text).toContain(
+      'personal',
+    )
+
+    /* a folder goes only once it is empty */
+    expect((await mcpCall(adminKey, 'delete_folder', { folder_id: campaigns.id })).text).toContain('not empty')
+    expect((await mcpCall(adminKey, 'delete_folder', { folder_id: spring.id })).text).toContain('not empty')
+    const out = await mcpCall(marketerKey, 'move_canvas', { canvas_id: deck, folder_id: null })
+    expect(out.isError, out.text).toBe(false)
+    expect(JSON.parse(out.text)).not.toHaveProperty('folder_id')
+    expect((await mcpCall(marketerKey, 'delete_folder', { folder_id: campaigns.id })).isError).toBe(true)
+    expect((await mcpCall(marketerKey, 'delete_folder', { folder_id: spring.id })).isError).toBe(false)
+    expect((await mcpCall(adminKey, 'delete_folder', { folder_id: campaigns.id })).isError).toBe(false)
+    const left = await mcpCall(marketerKey, 'list_folders', {})
+    expect(left.text).not.toContain(campaigns.id)
+    expect(left.text).not.toContain(spring.id)
+
+    /* a canvas is deleted by its owner or a workspace admin, and only under its own name */
+    expect((await mcpCall(sellerKey, 'delete_canvas', { canvas_id: deck, name: 'Spring deck' })).text).toContain(
+      'Nothing was deleted',
+    )
+    const wrongName = await mcpCall(marketerKey, 'delete_canvas', { canvas_id: deck, name: 'Ebook' })
+    expect(wrongName.isError).toBe(true)
+    expect(wrongName.text).toContain('is named "Spring deck"')
+    expect(await roleOn(marketer, deck)).toBe('edit')
+    expect((await mcpCall(marketerKey, 'delete_canvas', { canvas_id: boardCanvas, name: 'Board deck' })).isError).toBe(
+      true,
+    )
+    expect(await roleOn(exec, boardCanvas)).toBe('edit')
+    const gone = await mcpCall(marketerKey, 'delete_canvas', { canvas_id: deck, name: 'Spring deck' })
+    expect(gone.isError, gone.text).toBe(false)
+    expect(await roleOn(marketer, deck)).toBe(404)
+    expect(await listed(marketer)).not.toContain(deck)
+    const byAdmin = await mcpCall(adminKey, 'delete_canvas', { canvas_id: own, name: 'Private notes' })
+    expect(byAdmin.isError).toBe(true)
+    expect(await roleOn(marketer, own)).toBe('edit')
+  })
+
   it('approvers only: editors edit but only approvers and admins sign off — REST, room and MCP', async () => {
     await admin.put(ws(`/folders/${marketingId}/grants`), {
       principalType: 'user',
