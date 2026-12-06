@@ -1,5 +1,5 @@
 import { CAPTURE_PREFIX, pasteWebCapture } from '../lib/webCapture'
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { canEditOpenCanvas, pickedSelectors, roleOf, useStore } from '../lib/store'
 import { followPageInUrl } from '../lib/pageUrl'
 import { useCanvasDocumentTitle } from '../lib/canvasDocumentTitle'
@@ -232,7 +232,11 @@ export function CanvasPage({
   onSignIn?: () => void
 }) {
   const t = useT()
-  const canvas = useStore((s) => s.canvas)
+  /* what the page reads of the canvas: never the whole object, which a drag
+     replaces on every step (CODESTYLE, React and the store) */
+  const loadedCanvasId = useStore((s) => (s.canvas?.id === canvasId ? canvasId : null))
+  const canvasName = useStore((s) => s.canvas?.name)
+  const fontScope = useStore((s) => s.canvas?.workspaceId ?? null)
   const connected = useStore((s) => s.connected)
   const presences = useStore((s) => s.presences)
   const selectedId = useStore((s) => s.selectedId)
@@ -287,21 +291,26 @@ export function CanvasPage({
   const [presenting, setPresenting] = useState<string | null>(null)
   /* ⌘. acts only over the canvas view, outside PresentMode */
   const hideUiActive = canHideUi({ view: 'canvas', presenting: !!presenting })
-  const activePageId = useStore((s) => s.activePageId)
-  useCanvasDocumentTitle(canvas, canvasId)
-  /* Play starts on the selected frame, or on the page's flow start */
-  const playFrom = useMemo(
-    () => presentStartFrame(canvas, selectedId, activePageId),
-    [selectedId, canvas, activePageId],
+  /* the tab's title needs the open canvas's id and name, and nothing else of it */
+  const openCanvasId = useStore((s) => s.canvas?.id)
+  const openCanvasName = useStore((s) => s.canvas?.name)
+  useCanvasDocumentTitle(
+    openCanvasId !== undefined && openCanvasName !== undefined ? { id: openCanvasId, name: openCanvasName } : null,
+    canvasId,
   )
+  /* Play starts on the selected frame, or on the page's flow start; the page
+     holds only whether there is one, and the press works out which */
+  const canPresent = useStore((s) => !!presentStartFrame(s.canvas, s.selectedId, s.activePageId))
   /* one label for the bar's Play button and the phone sheet's Present row */
   const presentLabel = selectedId
     ? t('canvas.presentFromFrame')
-    : playFrom
+    : canPresent
       ? t('canvas.presentPrototype')
       : t('canvas.addFrameToPresent')
   const present = () => {
-    if (playFrom) setPresenting(playFrom)
+    const state = useStore.getState()
+    const from = presentStartFrame(state.canvas, state.selectedId, state.activePageId)
+    if (from) setPresenting(from)
   }
   /* returning from a GitHub App install: the setup redirect appends a signed
      pass — pull it off the URL and open the import modal on the repo picker */
@@ -353,8 +362,8 @@ export function CanvasPage({
      until this one's ws init lands), so only sync when it's really ours —
      otherwise closing a tab re-adds it from its own stale state. */
   useEffect(() => {
-    if (canvas?.id === canvasId) ensureTab(canvas.id, canvas.name)
-  }, [canvas, canvasId])
+    if (loadedCanvasId && canvasName !== undefined) ensureTab(loadedCanvasId, canvasName)
+  }, [loadedCanvasId, canvasName])
 
   /* back from checkout on the way to a component library: open the Components
      tab, whose panel holds the note and takes it from here */
@@ -385,8 +394,6 @@ export function CanvasPage({
   /* the font library, again when the canvas moves between workspaces (its
      library is the workspace's) and on return to the tab, so a font
      uploaded in Settings in another tab shows up without a reload */
-  const loadedCanvasId = canvas?.id === canvasId ? canvasId : null
-  const fontScope = canvas?.workspaceId ?? null
   useEffect(() => {
     /* a guest's frames carry their faces already; the library is for the Design panel */
     if (!loadedCanvasId || guest) return
@@ -693,11 +700,7 @@ export function CanvasPage({
           .then((made) => navigate(`/c/${made.id}`))
           .catch((err: Error) => showToast(err.message))
       },
-      present: () => {
-        const state = useStore.getState()
-        const from = presentStartFrame(state.canvas, state.selectedId, state.activePageId)
-        if (from) setPresenting(from)
-      },
+      present,
       toggleHideUi,
       toggleAgents: () => setShowActivity((open) => !open),
     }
@@ -740,7 +743,7 @@ export function CanvasPage({
 
   async function addFrame() {
     if (readOnly) return
-    const n = (canvas?.frames.length ?? 0) + 1
+    const n = (useStore.getState().canvas?.frames.length ?? 0) + 1
     const frame = await createCenteredFrame(canvasId, `Frame ${n}`, STARTER_HTML)
     select(frame.id)
   }
@@ -754,7 +757,8 @@ export function CanvasPage({
     [presences, me.clientId],
   )
 
-  const selectedFrame = canvas?.frames.find((f) => f.id === selectedId) ?? null
+  /* whether a frame is selected; the frame itself is read by the panel that shows it (SelectedFrame) */
+  const frameSelected = useStore((s) => !!s.selectedId && !!s.canvas?.frames.some((f) => f.id === s.selectedId))
   /* the panel only shows when a frame-name click (or deep link) opened it —
      selecting a frame by clicking its surface must not slide it in */
   const inspectorOpen = useStore((s) => s.inspectorOpen)
@@ -769,15 +773,14 @@ export function CanvasPage({
      who closed it keeps it closed across picks (`propertiesClosed`) */
   const selectedElement = useStore((s) => s.selectedElement)
   const elementPanelOpen = useStore((s) => s.elementPanelOpen)
-  const elementPicked = !!selectedFrame && selectedElement?.frameId === selectedFrame.id
+  const elementPicked = frameSelected && selectedElement?.frameId === selectedId
   const panelElement = elementPanelOpen && elementPicked ? selectedElement : null
   /* with nothing selected the slot is the page's own settings, once opened
      from the rail, until closed */
   const pagePanelOpen = useStore((s) => s.pagePanelOpen)
-  const pageShown = !readOnly && !selectedFrame && pagePanelOpen && !deferPanel
+  const pageShown = !readOnly && !frameSelected && pagePanelOpen && !deferPanel
   /* the frame Inspector, the element panel or the Page panel, whichever has the slot */
-  const propertiesShown =
-    (!readOnly && !!selectedFrame && !deferPanel && (!!panelElement || inspectorOpen)) || pageShown
+  const propertiesShown = (!readOnly && frameSelected && !deferPanel && (!!panelElement || inspectorOpen)) || pageShown
   /* ⇧R docks the rulers on the canvas's top and left edges; the bar and the
      floating chrome step in past them (the same test Stage draws them by) */
   const rulers = useStore((s) => s.rulers)
@@ -981,14 +984,14 @@ export function CanvasPage({
                 {t('canvas.share')}
               </Button>
             )}
-            <Tooltip label={playFrom ? `${presentLabel} · ${PRESENT_SHORTCUT_HINT}` : presentLabel} side="bottom">
+            <Tooltip label={canPresent ? `${presentLabel} · ${PRESENT_SHORTCUT_HINT}` : presentLabel} side="bottom">
               <span className="inline-flex">
                 <Button
                   variant="bare"
                   size="icon-sm"
                   className={barPillIconBtn}
                   aria-label={t('canvas.presentPrototypeLabel')}
-                  disabled={!playFrom}
+                  disabled={!canPresent}
                   onClick={present}
                 >
                   <PlayIcon className="size-3.5" />
@@ -1144,18 +1147,24 @@ export function CanvasPage({
                 }}
               />
             )}
-            {!isMobile && !readOnly && selectedFrame && panelElement && !deferPanel && (
-              <ElementPanel
-                /* never keyed: picking the next element, in this frame or
-                   another, swaps the values in place instead of remounting */
-                frame={selectedFrame}
-                selector={panelElement.selector}
-                surface={panelSurface}
-                style={{ right: chrome.properties }}
-              />
+            {!isMobile && !readOnly && panelElement && !deferPanel && (
+              <SelectedFrame>
+                {(frame) => (
+                  <ElementPanel
+                    /* never keyed: picking the next element, in this frame or
+                       another, swaps the values in place instead of remounting */
+                    frame={frame}
+                    selector={panelElement.selector}
+                    surface={panelSurface}
+                    style={{ right: chrome.properties }}
+                  />
+                )}
+              </SelectedFrame>
             )}
-            {!isMobile && !readOnly && selectedFrame && inspectorOpen && !panelElement && !deferPanel && (
-              <Inspector frame={selectedFrame} surface={panelSurface} style={{ right: chrome.properties }} />
+            {!isMobile && !readOnly && inspectorOpen && !panelElement && !deferPanel && (
+              <SelectedFrame>
+                {(frame) => <Inspector frame={frame} surface={panelSurface} style={{ right: chrome.properties }} />}
+              </SelectedFrame>
             )}
             {!isMobile && pageShown && <PagePanel surface={panelSurface} style={{ right: chrome.properties }} />}
             {!isMobile && showActivity && (
@@ -1183,10 +1192,10 @@ export function CanvasPage({
                 onToggleAgents={() => setShowActivity((open) => !open)}
                 inspectorOpen={propertiesShown}
                 inspectorAvailable={!readOnly}
-                inspectTarget={selectedFrame ? (elementPicked ? 'element' : 'frame') : 'page'}
+                inspectTarget={frameSelected ? (elementPicked ? 'element' : 'frame') : 'page'}
                 onToggleInspector={() => {
                   const s = useStore.getState()
-                  if (!selectedFrame) {
+                  if (!frameSelected) {
                     s.setPagePanelOpen(!s.pagePanelOpen)
                     return
                   }
@@ -1278,7 +1287,7 @@ export function CanvasPage({
                 <Button
                   variant="ghost"
                   className="h-11 justify-start gap-2.5 border-line bg-surface px-4"
-                  disabled={!playFrom}
+                  disabled={!canPresent}
                   onClick={() => {
                     setShowMobileActions(false)
                     present()
@@ -1316,7 +1325,7 @@ export function CanvasPage({
               the open state they read from is untouched, so they are back
               as they were when ⌘. restores the chrome */}
           <Sheet
-            open={!readOnly && !!selectedFrame && inspectorOpen && !deferPanel && !uiHidden}
+            open={!readOnly && frameSelected && inspectorOpen && !deferPanel && !uiHidden}
             /* closing the sheet keeps the frame selected: tapping its name
                brings the properties back, as it first opened them */
             onOpenChange={(open) => {
@@ -1332,7 +1341,7 @@ export function CanvasPage({
               className="max-h-[calc(100svh-56px)] gap-0 overflow-hidden rounded-t-panel border-line bg-surface p-0 shadow-pop data-[side=bottom]:h-[min(78svh,680px)]"
             >
               <SheetTitle className="sr-only">{t('canvas.frameInspector')}</SheetTitle>
-              {selectedFrame && <Inspector frame={selectedFrame} surface="inline" />}
+              <SelectedFrame>{(frame) => <Inspector frame={frame} surface="inline" />}</SelectedFrame>
             </SheetContent>
           </Sheet>
           <Sheet open={showActivity && !uiHidden} onOpenChange={setShowActivity}>
@@ -1389,14 +1398,9 @@ export function CanvasPage({
           )
         }}
       />
-      {showShare && canvas && (
-        <ShareModal
-          key={canvas.id}
-          canvas={canvas}
-          onChange={(patch) => {
-            const current = useStore.getState().canvas
-            if (current?.id === canvasId) useStore.getState().setCanvas({ ...current, ...patch })
-          }}
+      {showShare && (
+        <CanvasShare
+          canvasId={canvasId}
           onClose={() => setShowShare(false)}
           onCopied={() => {
             setShowShare(false)
@@ -1572,18 +1576,44 @@ function CanvasIdMenu({ canvasId, onCopied }: { canvasId: string; onCopied: (msg
 
 /* The canvas title doubles as its rename field. */
 function CanvasName({ readOnly }: { readOnly: boolean }) {
-  const canvas = useStore((s) => s.canvas)
+  const name = useStore((s) => s.canvas?.name)
   return (
     <TopBarTitle
       pill
       readOnly={readOnly}
-      loading={!canvas}
-      value={canvas?.name ?? ''}
-      onCommit={(name) => {
-        if (!canvas) return
-        api.renameCanvas(canvas.id, name).catch(console.error)
-        useStore.getState().renameCanvasLocal(name)
+      loading={name === undefined}
+      value={name ?? ''}
+      onCommit={(next) => {
+        const id = useStore.getState().canvas?.id
+        if (!id) return
+        api.renameCanvas(id, next).catch(console.error)
+        useStore.getState().renameCanvasLocal(next)
       }}
+    />
+  )
+}
+
+/* The selected frame, read here and not in CanvasPage: a drag or resize
+   replaces it on every step, and only the panel showing it should redraw. */
+function SelectedFrame({ children }: { children: (frame: Frame) => ReactNode }) {
+  const frame = useStore((s) => s.canvas?.frames.find((f) => f.id === s.selectedId))
+  return frame ? children(frame) : null
+}
+
+/* The share modal, which reads the whole canvas only while it is open. */
+function CanvasShare({ canvasId, onClose, onCopied }: { canvasId: string; onClose: () => void; onCopied: () => void }) {
+  const canvas = useStore((s) => s.canvas)
+  if (!canvas) return null
+  return (
+    <ShareModal
+      key={canvas.id}
+      canvas={canvas}
+      onChange={(patch) => {
+        const current = useStore.getState().canvas
+        if (current?.id === canvasId) useStore.getState().setCanvas({ ...current, ...patch })
+      }}
+      onClose={onClose}
+      onCopied={onCopied}
     />
   )
 }

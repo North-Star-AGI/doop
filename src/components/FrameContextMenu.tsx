@@ -85,7 +85,7 @@ export function FrameContextMenu({ frame, at, element }: FrameMenuProps) {
 }
 
 function FrameMenuItems({
-  frame,
+  frame: shown,
   at,
   element,
   onExport,
@@ -94,6 +94,9 @@ function FrameMenuItems({
   setSavingApproval,
 }: FrameMenuItemsProps) {
   const t = useT()
+  /* the live frame: a Layers row hands over the copy it last drew, which a
+     move leaves behind (Copy as PNG renders at the frame's size) */
+  const frame = useStore((s) => s.canvas?.frames.find((f) => f.id === shown.id)) ?? shown
   /* a right-click inside a multi-selection acts on the whole group */
   const selectedIds = useStore((s) => s.selectedIds)
   /* a view or comment link keeps the items that only read the frame */
