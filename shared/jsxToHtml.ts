@@ -377,7 +377,8 @@ function readRoots(source: string): Node[] {
   const root = readElement(reader)
   /* one design a file: markup returned further down would be another component, and which of the
      two is the design cannot be told, so neither is taken */
-  const rest = source.slice(reader.at)
+  /* comments are not code: blanked, at their own length, so a place found is still the source's */
+  const rest = source.slice(reader.at).replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (comment) => ' '.repeat(comment.length))
   const second = /\breturn\s*\(?\s*<|=>\s*\(?\s*</.exec(rest)
   if (second)
     throw new JsxError('more than one component: keep the design alone in its file', source, reader.at + second.index)

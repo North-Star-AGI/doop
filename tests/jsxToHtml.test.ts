@@ -63,6 +63,10 @@ describe('static JSX to HTML', () => {
     expect(jsxToHtml('(\n  <p style={{ color: "red" }}>Hi</p>\n)\n')).toBe('<p style="color:red">Hi</p>')
   })
 
+  it('reads past comments after the design', () => {
+    expect(jsxToHtml('( <p>Hi</p> ); // exported design\n/* return <b>old</b> */\n')).toBe('<p>Hi</p>')
+  })
+
   it('reads the markup out of a component', () => {
     expect(jsxToHtml('const A = () => <p>hi</p>')).toBe('<p>hi</p>')
     expect(jsxToHtml('export default function A() {\n  return (\n    <p>hi</p>\n  );\n}')).toBe('<p>hi</p>')
