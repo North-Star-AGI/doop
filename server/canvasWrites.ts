@@ -699,6 +699,10 @@ export function runCanvasWrite<const C extends CanvasWrite>(
     /* refused alike wherever it runs: it depends on the command alone */
     const unbalanced = command.type === 'edit-frame-html' && unbalancedEdit(command.find, command.replace)
     if (unbalanced) return Promise.resolve({ ok: false, unbalanced } as CanvasWriteResult<C>)
+    /* a write may merge a stale save against the revision an instance was made from, or add
+       a revision: the canvas's components' earlier revisions are read first, once */
+    const revisions = store.revisionsGate(canvasId)
+    if (revisions) return revisions.then(() => runCanvasWrite(canvasId, command))
     /* the dispatch is the one place types are asserted: TypeScript cannot follow a command's
        type into the handler of that type (a correlated union). `satisfies` above checks each
        handler against its command, and `CanvasWriteResults` is read off the handlers, so what

@@ -598,6 +598,9 @@ export interface ElementComment {
   parentId?: string
 }
 
+/** how many of a canvas's newest activity lines its Activity tab shows */
+export const ACTIVITY_SHOWN = 100
+
 export interface ActivityItem {
   id: string
   actorName: string

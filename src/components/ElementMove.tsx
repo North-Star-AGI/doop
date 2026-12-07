@@ -125,7 +125,8 @@ export function useElementMove(frame: Frame, layoutZoom: number) {
   function start(
     e: Press,
     fallback: Fallback,
-    onDoubleClick: (selector: string) => void,
+    /* `picked`: this frame's picked layers as the second press found them */
+    onDoubleClick: (selector: string, picked: string[]) => void,
     onLayerHit: (hit: ElementMoveHit) => void,
   ): boolean {
     const s = useStore.getState()
@@ -347,6 +348,11 @@ export function useElementMove(frame: Frame, layoutZoom: number) {
     function pickHit() {
       if (picked) return
       picked = true
+      /* the hit test answers after the press, on a busy page after the
+         release: a pick made in between is newer than this press and stays
+         (a double-click that went into a group, which this would pick back) */
+      const now = useStore.getState()
+      if (now.selectedElement !== s.selectedElement || now.selectedElements !== s.selectedElements) return
       useStore.getState().select(frame.id)
       if (layer) {
         /* a drag of one of several picked layers keeps the pick, the pressed
@@ -858,7 +864,7 @@ export function useElementMove(frame: Frame, layoutZoom: number) {
         Math.hypot(ev.clientX - previous.x, ev.clientY - previous.y) < 4
       ) {
         lastClick.current = null
-        onDoubleClick?.(clicked)
+        onDoubleClick?.(clicked, pickedHere)
       }
     }
     /** until the source, and the frame it went into, show what was saved */

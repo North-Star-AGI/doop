@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CustomFont } from '../shared/fonts'
 
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   refreshAssetRefs: () => {},
   saveFrame: () => {},
   saveFrameNow: async () => {},
@@ -11,6 +12,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},

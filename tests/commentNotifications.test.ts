@@ -17,6 +17,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -65,7 +67,7 @@ const PAGES = [{ id: 'p1', name: 'Page 1' }]
 
 let unsubscribe = () => {}
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.useFakeTimers()
   vi.clearAllMocks()
   mocks.workspaceMembers.mockReturnValue(['carol'])
@@ -76,11 +78,10 @@ beforeEach(() => {
   actions.hydrateLogs({
     tasks: new Map(),
     feedback: new Map(),
-    comments: new Map([[CANVAS.id, []]]),
-    activity: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })
+  actions.setComments(CANVAS.id, [])
   vi.spyOn(store, 'getFrame').mockImplementation((id) => (id === FRAME.id ? FRAME : undefined))
   /* a comment stamps its element's id into the frame: apply it to the fixture */
   vi.spyOn(store, 'updateFrame').mockImplementation((id, patch) => {
@@ -120,7 +121,7 @@ describe('who is told', () => {
     mocks.sendMail.mockClear()
     await deliver()
     mocks.sendMail.mockClear()
-    actions.replyToComment(root.id, 'Sure', 'alice', 'alice')
+    await actions.replyToComment(root.id, 'Sure', 'alice', 'alice')
     await deliver()
     expect(sentTo()).toEqual(['bob@example.com', 'carol@example.com', 'dave@example.com'])
   })
@@ -130,7 +131,7 @@ describe('who is told', () => {
     await deliver()
     mocks.sendMail.mockClear()
     /* MCP attributes an agent reply to the connecting user — alice here */
-    actions.replyToComment(root.id, 'Done — bumped the heading', 'Doop', 'alice', 'agent')
+    await actions.replyToComment(root.id, 'Done — bumped the heading', 'Doop', 'alice', 'agent')
     await deliver()
     expect(sentTo()).toContain('alice@example.com')
     expect(sentTo()).toContain('dave@example.com')
@@ -148,7 +149,7 @@ describe('who is told', () => {
     const root = await comment('Can this be bigger?', 'dave') // a share-link visitor
     await deliver()
     mocks.sendMail.mockClear()
-    actions.replyToComment(root.id, 'Sure', 'alice', 'alice')
+    await actions.replyToComment(root.id, 'Sure', 'alice', 'alice')
     /* before the batch sends: bob is removed, carol's workspace membership
        ends, and the share link dave came in through is turned off */
     vi.spyOn(store, 'getCanvas').mockReturnValue({ ...CANVAS, memberIds: [], linkAccess: 'none' })
@@ -201,12 +202,12 @@ describe('the email itself', () => {
   const person = { id: 'bob', name: 'Bob', email: 'bob@example.com' }
 
   it('says "the canvas" for a comment pinned to the canvas and links to its page', async () => {
-    const root = actions.addCanvasComment(
+    const root = (await actions.addCanvasComment(
       CANVAS.id,
       { pageId: 'p1', x: 10, y: 20, text: 'Gap here' },
       'alice',
       'alice',
-    )!
+    ))!
     await deliver()
     const toBob = mocks.sendMail.mock.calls.map(([m]) => m).find((m) => m.to === 'bob@example.com')!
     expect(toBob.subject).toBe('alice commented on “Landing”')
@@ -229,7 +230,7 @@ describe('the email itself', () => {
 
   it('links a reply to its root, since only roots have pins', async () => {
     const root = await comment('Too small', 'dave')
-    const reply = actions.replyToComment(root.id, 'Agreed', 'alice', 'alice')!
+    const reply = (await actions.replyToComment(root.id, 'Agreed', 'alice', 'alice'))!
     const mail = notify.digest(person, CANVAS, [{ comment: reply, frameName: FRAME.name, actorKind: 'user' }])
     expect(mail.subject).toBe('alice replied on “Landing”')
     expect(mail.text).toContain('alice replied in “Hero”:')
@@ -304,7 +305,7 @@ describe('@mentions', () => {
     const root = await comment('Can this be bigger?', 'dave')
     await deliver()
     mocks.sendMail.mockClear()
-    actions.replyToComment(root.id, 'Done, @dave', 'alice', 'alice', 'user', tagged(['dave'], 'Done, @dave'))
+    await actions.replyToComment(root.id, 'Done, @dave', 'alice', 'alice', 'user', tagged(['dave'], 'Done, @dave'))
     await vi.advanceTimersByTimeAsync(0)
     expect(sentTo()).toEqual(['dave@example.com'])
   })
@@ -313,7 +314,7 @@ describe('@mentions', () => {
     const root = await comment('Make it pop', 'dave')
     await deliver()
     mocks.sendMail.mockClear()
-    actions.replyToComment(root.id, 'Done. @alice', 'Doop', 'alice', 'agent', tagged(['alice'], 'Done. @alice'))
+    await actions.replyToComment(root.id, 'Done. @alice', 'Doop', 'alice', 'agent', tagged(['alice'], 'Done. @alice'))
     await vi.advanceTimersByTimeAsync(0)
     expect(mails().find((m) => m.to === 'alice@example.com')?.subject).toBe('Doop mentioned you on “Landing”')
   })

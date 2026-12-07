@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 /* Page and frame writes persist and broadcast like any canvas change; these
    tests only care about the canvas the tools leave behind, so both are stubbed. */
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   refreshAssetRefs: () => {},
   saveFrame: () => {},
   saveFrameNow: async () => {},
@@ -10,6 +11,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -372,7 +375,7 @@ describe("the resident agent's calls are checked against the parameters it was s
     const result = await run('set_status', { status: 'x'.repeat(141) })
     expect(result.is_error).toBe(true)
     expect(String(result.content)).toContain('status')
-    expect(actions.getTasks(canvasId).some((task) => task.status?.startsWith('xxx'))).toBe(false)
+    expect((await actions.tasks(canvasId)).some((task) => task.status?.startsWith('xxx'))).toBe(false)
   })
 
   it('refuses a wrong type and changes nothing', async () => {

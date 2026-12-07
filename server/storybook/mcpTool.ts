@@ -206,7 +206,7 @@ export function registerStorybookMcpTools(server: McpServer, helpers: McpToolHel
         const actor = actorFrom(agent_name)
         if (!helpers.takeImportSlot(ownerId)) return err('import rate limit — wait a minute')
         const count = parsed?.length ?? picks.length
-        const job = startStorybookJob(
+        const job = await startStorybookJob(
           {
             canvasId: canvas_id,
             url: base,
@@ -261,7 +261,7 @@ export function registerStorybookMcpTools(server: McpServer, helpers: McpToolHel
           return err(`another Storybook job is running on this canvas (${running.id}); retry after it finishes`)
         if (!helpers.takeImportSlot(ownerId)) return err('import rate limit — wait a minute')
         const actor = actorFrom(agent_name)
-        const job = startStorybookJob(
+        const job = await startStorybookJob(
           {
             canvasId: canvas_id,
             url: source.url,

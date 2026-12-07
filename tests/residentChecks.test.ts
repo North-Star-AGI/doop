@@ -10,6 +10,7 @@ import type { AgentTurnRequest } from '../server/agentModel.ts'
 const mocks = vi.hoisted(() => ({ pickModel: vi.fn() }))
 
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
   refreshAssetRefs: () => {},
   saveCanvas: () => {},
   saveFrame: () => {},
@@ -21,6 +22,8 @@ vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveActivity: () => {},
   saveDecision: () => {},
   saveProposal: () => {},
@@ -232,16 +235,20 @@ async function runCard(model: unknown): Promise<AgentTask> {
   actions.hydrateLogs({
     tasks: new Map([[canvasId, [card]]]),
     feedback: new Map(),
-    comments: new Map(),
-    activity: new Map(),
     decisions: new Map(),
     proposals: new Map(),
   })
   mocks.pickModel.mockResolvedValue(model)
   resident.onFeedback(canvasId)
-  const settled = () => actions.getTasks(canvasId).find((t) => t.id === id)
-  await vi.waitFor(() => expect(settled()?.endedAt ?? settled()?.failedAt).toBeDefined(), { timeout: 5000 })
-  return settled()!
+  const settled = async () => (await actions.tasks(canvasId)).find((t) => t.id === id)
+  await vi.waitFor(
+    async () => {
+      const card = await settled()
+      expect(card?.endedAt ?? card?.failedAt).toBeDefined()
+    },
+    { timeout: 5000 },
+  )
+  return (await settled())!
 }
 
 const LIMIT: LocalAgentResult = { success: false, text: 'Reached maximum number of turns (200)', limitReached: true }

@@ -121,8 +121,11 @@ function snapshotNow(): Promise<string | null> {
     if (src) clone.setAttribute('src', src)
     clone.removeAttribute('srcset')
     clone.removeAttribute('sizes')
-    /* an object URL names bytes only this document can reach */
-    if (src && src.indexOf('blob:') === 0) reads.push(readBlobUrl(src, clone))
+    /* an object URL names bytes only this document can reach. Chromium
+       leaves currentSrc empty until the image has loaded, so one still
+       loading (a script has just made it) is known by its src. */
+    const objectUrl = src || imgs[i]!.src
+    if (objectUrl.indexOf('blob:') === 0) reads.push(readBlobUrl(objectUrl, clone))
   }
   root.querySelectorAll('picture > source').forEach((source) => {
     source.remove()

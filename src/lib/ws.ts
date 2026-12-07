@@ -293,7 +293,8 @@ function handle(msg: ServerMessage) {
         if (firstJoin && !roleAllows(msg.canvas.role ?? 'edit', 'edit')) s.setTool('hand')
       }
       s.setPresences(msg.presences)
-      s.setActivity(msg.activity)
+      /* the Activity tab reads the lines when it is shown; the room sends the ones that follow */
+      s.resetActivity()
       s.setTasks(msg.tasks)
       s.setFeedback(msg.feedback)
       s.setComments(msg.comments)

@@ -87,6 +87,8 @@ export function App() {
      the page would show its not-found screen. End the impersonation and
      arrive as the admin instead. */
   const canvasId = path.match(/^\/c\/([^/]+)/)?.[1]
+  /* /c/<id>/proto: the prototype player, full page */
+  const prototypeOf = path.match(/^\/c\/([^/]+)\/proto\/?$/)?.[1]
   /* the support chat bubble stays off the editor, where it would cover the
      zoom bar; every other page keeps it */
   useEffect(() => setSupportWidgetVisible(!canvasId), [canvasId])
@@ -177,18 +179,22 @@ export function App() {
 
   /* signed out on a canvas link: the canvas itself, read-only, as long as
      the owner shared it by link (server: guestCanvasRole); a private one
-     refuses the join and lands on the sign-in form below. The prototype
-     player stays behind sign-in. */
-  if (!session && canvasId && !path.includes('/proto') && !signInRequired && !guestAuth)
+     refuses the join and lands on the sign-in form below. Its prototype
+     link plays the same way, as a shared Figma prototype does. */
+  if (!session && canvasId && !signInRequired && !guestAuth)
     return (
       <ShellDragBar>
-        <CanvasPage
-          canvasId={canvasId}
-          key={canvasId}
-          guest
-          onSignUp={() => setGuestAuth('signup')}
-          onSignIn={() => setGuestAuth('signin')}
-        />
+        {prototypeOf ? (
+          <PrototypePage canvasId={prototypeOf} key={prototypeOf} guest />
+        ) : (
+          <CanvasPage
+            canvasId={canvasId}
+            key={canvasId}
+            guest
+            onSignUp={() => setGuestAuth('signup')}
+            onSignIn={() => setGuestAuth('signin')}
+          />
+        )}
       </ShellDragBar>
     )
 
@@ -210,8 +216,6 @@ export function App() {
      session back and reloads. */
   if (path.startsWith('/admin') && (!me || returningToAdmin)) return <div className="auth-page" />
 
-  /* /c/<id>/proto: the prototype player, full page */
-  const prototypeOf = path.match(/^\/c\/([^/]+)\/proto\/?$/)?.[1]
   const screen = prototypeOf ? (
     <PrototypePage canvasId={prototypeOf} key={prototypeOf} />
   ) : canvasId ? (

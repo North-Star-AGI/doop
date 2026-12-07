@@ -155,9 +155,9 @@ import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 /** Reaches agents whose session predates set_status (or who skipped the guide). */
 type ToolContent = { content: { type: 'text' | 'image'; [k: string]: unknown }[] }
 
-function appendStatusNudge<T extends ToolContent>(result: T, canvasId: string, actor?: Actor): T {
+async function appendStatusNudge<T extends ToolContent>(result: T, canvasId: string, actor?: Actor): Promise<T> {
   if (!actor) return result
-  if (actions.hasAnnouncedTask(canvasId, actor)) return result
+  if (await actions.hasAnnouncedTask(canvasId, actor)) return result
   result.content.push({
     type: 'text' as const,
     text: 'You have not announced what you are working on. Call set_status with a one-line, present-tense summary (e.g. "Designing a pricing page, dark editorial style") — it shows live next to your name and builds your task history in the panel. Update it when your focus shifts; clear it with "" when done.',
@@ -230,12 +230,12 @@ function whoseWork(task: { agentName: string; agentKey?: string }, actor: Actor)
 
 /** Claimed feedback as an agent is handed it, by get_feedback and by the agent API
  *  (server/agentApi.ts): who asked, what for, and whose work it is about. */
-export function describeFeedback(
+export async function describeFeedback(
   canvasId: string,
-  claimed: ReturnType<typeof actions.takeFeedbackFor>,
+  claimed: Awaited<ReturnType<typeof actions.takeFeedbackFor>>,
   actor: Actor,
-): { from: string; text: string; about?: string; at: string }[] {
-  const tasks = actions.getTasks(canvasId)
+): Promise<{ from: string; text: string; about?: string; at: string }[]> {
+  const tasks = await actions.tasks(canvasId)
   return claimed.map((item) => {
     const task = tasks.find((candidate) => candidate.id === item.taskId)
     return {
@@ -249,11 +249,11 @@ export function describeFeedback(
 
 /** Append any undelivered human feedback for this agent to a tool result.
  *  MCP is pull-based, so this is the channel through which humans steer agents. */
-function appendFeedback<T extends ToolContent>(result: T, canvasId: string, actor?: Actor): T {
+async function appendFeedback<T extends ToolContent>(result: T, canvasId: string, actor?: Actor): Promise<T> {
   if (!actor) return result
-  const pending = actions.takeFeedbackFor(canvasId, actor)
+  const pending = await actions.takeFeedbackFor(canvasId, actor)
   if (pending.length === 0) return result
-  const tasks = actions.getTasks(canvasId)
+  const tasks = await actions.tasks(canvasId)
   const lines = pending.map((f) => {
     const task = tasks.find((t) => t.id === f.taskId)
     const about = task ? ` (about ${whoseWork(task, actor)} work: “${task.status}”)` : ''
@@ -269,9 +269,9 @@ function appendFeedback<T extends ToolContent>(result: T, canvasId: string, acto
 /** The read-only tools' share of the feedback channel: says open human
  *  feedback is waiting without claiming it, so a read never writes. Claiming
  *  stays with get_feedback and the tools that change the canvas. */
-function appendFeedbackNotice<T extends ToolContent>(result: T, canvasId: string, actor?: Actor): T {
+async function appendFeedbackNotice<T extends ToolContent>(result: T, canvasId: string, actor?: Actor): Promise<T> {
   if (!actor) return result
-  const open = actions.openFeedbackFor(canvasId, actor).length
+  const open = (await actions.openFeedbackFor(canvasId, actor)).length
   if (open === 0) return result
   result.content.push({
     type: 'text' as const,
@@ -362,15 +362,15 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
   /* Feedback is claimed, and set_status nudged, only for agents that may
      act on it: claiming assigns a human's request to this agent, which a
      read-only agent could never carry out. */
-  const withFeedback = <T extends ToolContent>(result: T, canvasId: string, actor?: Actor): T =>
+  const withFeedback = async <T extends ToolContent>(result: T, canvasId: string, actor?: Actor): Promise<T> =>
     roleAllows(roleOn(canvasId), 'edit') ? appendFeedback(result, canvasId, actor) : result
-  const withFeedbackNotice = <T extends ToolContent>(result: T, canvasId: string, actor?: Actor): T =>
+  const withFeedbackNotice = async <T extends ToolContent>(result: T, canvasId: string, actor?: Actor): Promise<T> =>
     roleAllows(roleOn(canvasId), 'edit')
-      ? appendRepoCardsNotice(appendFeedbackNotice(result, canvasId, actor), canvasId)
+      ? appendRepoCardsNotice(await appendFeedbackNotice(result, canvasId, actor), canvasId)
       : result
   /* repo import cards this account queued for its own agent (no Doop Agent plan) */
-  const appendRepoCardsNotice = <T extends ToolContent>(result: T, canvasId: string): T => {
-    const mine = actions.waitingOutsideCards(canvasId, ownerId)
+  const appendRepoCardsNotice = async <T extends ToolContent>(result: T, canvasId: string): Promise<T> => {
+    const mine = await actions.waitingOutsideCards(canvasId, ownerId)
     if (!mine.length) return result
     const repos = [...new Set(mine.map((c) => c.payload?.repo))].join(', ')
     result.content.push({
@@ -379,7 +379,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     })
     return result
   }
-  const withStatusNudge = <T extends ToolContent>(result: T, canvasId: string, actor?: Actor): T =>
+  const withStatusNudge = async <T extends ToolContent>(result: T, canvasId: string, actor?: Actor): Promise<T> =>
     roleAllows(roleOn(canvasId), 'edit') ? appendStatusNudge(result, canvasId, actor) : result
   const noComment = (id: string) => err(`no comment with id ${id} on this canvas`)
   /* export_frame's PDF: the file travels inside the tool result, not as a
@@ -440,8 +440,8 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       const outcome = await handler.run(args, { canvas, actor, userId: ownerId, surface: 'mcp' })
       if (!outcome.ok) return err(outcome.error)
       return handler.access === 'view'
-        ? withFeedbackNotice(text(outcome.data), canvas.id, args.agent_name ? actor : undefined)
-        : withFeedback(text(outcome.data), canvas.id, actor)
+        ? await withFeedbackNotice(text(outcome.data), canvas.id, args.agent_name ? actor : undefined)
+        : await withFeedback(text(outcome.data), canvas.id, actor)
     }
   }
 
@@ -507,7 +507,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         })
         content.push({ type: 'text' as const, text: INSPIRATION_USAGE_NOTE })
         const result = { content }
-        return canvas_id ? withFeedbackNotice(result, canvas_id, actorFrom(agent_name)) : result
+        return canvas_id ? await withFeedbackNotice(result, canvas_id, actorFrom(agent_name)) : result
       } catch (e) {
         return err(e instanceof Error ? e.message : 'inspiration search failed')
       }
@@ -622,7 +622,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       if (!overview.ok) return err(overview.error)
       arrive(canvas_id, agent_name)
       return withPreview(
-        withFeedbackNotice(text(overview.data), canvas_id, agent_name ? actorFrom(agent_name) : undefined),
+        await withFeedbackNotice(text(overview.data), canvas_id, agent_name ? actorFrom(agent_name) : undefined),
         canvas_id,
         overview.shown,
       )
@@ -647,7 +647,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
           guidelines: [],
           note: 'No style guides on this canvas yet. Set one with set_guidelines when a human hands you brand or style rules.',
         })
-      return withFeedbackNotice(
+      return await withFeedbackNotice(
         text({
           guidelines: docs.map((d) => ({
             name: d.name,
@@ -689,7 +689,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         )
       }
       if (agent_name) actions.markGuidelinesSeen(canvas_id, agentKeyOf(actorFrom(agent_name)))
-      return withFeedbackNotice(text(doc.markdown), canvas_id, agent_name ? actorFrom(agent_name) : undefined)
+      return await withFeedbackNotice(text(doc.markdown), canvas_id, agent_name ? actorFrom(agent_name) : undefined)
     },
   )
 
@@ -797,7 +797,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
             : 'no style references pinned on this canvas yet',
         )
       }
-      return withFeedbackNotice(
+      return await withFeedbackNotice(
         text({
           id: ref.id,
           title: ref.title,
@@ -869,8 +869,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         if (!frame || frame.canvasId !== canvas_id) return noFrame(frame_id)
       }
       arrive(canvas_id, agent_name)
-      const comments = actions
-        .getComments(canvas_id)
+      const comments = (await actions.comments(canvas_id))
         .filter((comment) => frame_id === undefined || comment.frameId === frame_id)
         .filter((comment) => include_resolved || comment.resolvedAt === undefined)
       // Deliberately omit withFeedback: inspecting comments must not claim work.
@@ -893,10 +892,11 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     },
     async ({ canvas_id, comment_id, text: body, agent_name }) => {
       if (!canvasFor(canvas_id, 'comment')) return noCanvas(canvas_id)
-      const found = actions.findComment(comment_id)
+      const found = await actions.comment(comment_id)
       if (!found || found.canvasId !== canvas_id) return noComment(comment_id)
       const canvas = store.getCanvas(canvas_id)
-      if (!body.trim() || !canvas || !actions.openThread(comment_id)) return err('thread resolved or empty text')
+      if (!body.trim() || !canvas || !(await actions.openThread(comment_id)))
+        return err('thread resolved or empty text')
       /* people it tags are emailed; a person's name is never an agent's */
       const mentions = await resolveCommentMentions(canvas, body.trim(), { authorIds: threadAuthorIds(found) })
       /* an @mention commands the resident agent to change frames — the REST
@@ -920,7 +920,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       /* attributed to the agent, billed to the connecting user: the resident
          picks whose model account pays from the requester id, and without one
          it falls back to the canvas owner's — wrong on a shared canvas */
-      const reply = actions.replyToComment(comment_id, body, actor.name, ownerId, 'agent', mentions)
+      const reply = await actions.replyToComment(comment_id, body, actor.name, ownerId, 'agent', mentions)
       if (!reply) {
         /* the thread closed while the meter was being written: give the task back */
         if (gate && ownerId) {
@@ -930,7 +930,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         }
         return err('thread resolved meanwhile')
       }
-      return withFeedback(text(reply), canvas_id, actor)
+      return await withFeedback(text(reply), canvas_id, actor)
     },
   )
 
@@ -962,10 +962,10 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     async ({ canvas_id, agent_name }) => {
       if (!canvasFor(canvas_id, 'edit')) return noCanvas(canvas_id)
       const actor = actorFrom(agent_name)
-      const fbs = actions.takeFeedbackFor(canvas_id, actor)
+      const fbs = await actions.takeFeedbackFor(canvas_id, actor)
       if (fbs.length === 0) return text({ feedback: [], note: 'No open feedback requests right now.' })
       return text({
-        feedback: describeFeedback(canvas_id, fbs, actor),
+        feedback: await describeFeedback(canvas_id, fbs, actor),
         note: "These requests are now assigned to you. Address each one (a human request overrides the don't-touch-others'-frames etiquette), review with get_frame_screenshot, and update your set_status.",
       })
     },
@@ -990,14 +990,14 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       if (!canvasFor(canvas_id, 'edit')) return noCanvas(canvas_id)
       const actor = actorFrom(agent_name)
       arrive(canvas_id, agent_name)
-      const cards = actions.takeOutsideRepoCards(canvas_id, actor, ownerId, limit ?? 4)
+      const cards = await actions.takeOutsideRepoCards(canvas_id, actor, ownerId, limit ?? 4)
       if (!cards.length) return text({ cards: [], note: 'No repo import cards are waiting on this canvas.' })
       const briefs = []
       for (const card of cards) {
         try {
           const brief = await repoCardBrief(canvas_id, card)
           if (!brief) {
-            actions.failCard(canvas_id, card.id, 'This card lost its repository details. Import again.')
+            await actions.failCard(canvas_id, card.id, 'This card lost its repository details. Import again.')
             continue
           }
           const screen = card.payload?.screen
@@ -1019,7 +1019,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
             tree: brief.tree,
           })
         } catch (e) {
-          actions.failCard(
+          await actions.failCard(
             canvas_id,
             card.id,
             `Could not read the repository: ${e instanceof Error ? e.message : String(e)}. Retry when you are ready.`,
@@ -1050,7 +1050,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     },
     async ({ canvas_id, card_id, paths, agent_name }) => {
       if (!canvasFor(canvas_id, 'edit')) return noCanvas(canvas_id)
-      const card = actions.outsideCardOf(canvas_id, card_id, actorFrom(agent_name), ownerId)
+      const card = await actions.outsideCardOf(canvas_id, card_id, actorFrom(agent_name), ownerId)
       if (!card) return err(`you hold no open repo import card ${card_id} on this canvas — call take_repo_cards first`)
       try {
         return text({ files: await readRepoFilesFor(canvas_id, card, paths) })
@@ -1079,11 +1079,11 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     async ({ canvas_id, card_id, html, markdown, failed_reason, agent_name }) => {
       if (!canvasFor(canvas_id, 'edit')) return noCanvas(canvas_id)
       const actor = actorFrom(agent_name)
-      const card = actions.outsideCardOf(canvas_id, card_id, actor, ownerId)
+      const card = await actions.outsideCardOf(canvas_id, card_id, actor, ownerId)
       if (!card) return err(`you hold no open repo import card ${card_id} on this canvas — call take_repo_cards first`)
       if (failed_reason) {
-        actions.failCard(canvas_id, card.id, failed_reason)
-        return withFeedback(text({ ok: true, card_id, failed: true }), canvas_id, actor)
+        await actions.failCard(canvas_id, card.id, failed_reason)
+        return await withFeedback(text({ ok: true, card_id, failed: true }), canvas_id, actor)
       }
       try {
         const landed = await deliverRepoCard(
@@ -1093,11 +1093,11 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
           actor,
           'mcp',
         )
-        const left = actions.takeOutsideRepoCards(canvas_id, actor, ownerId, 0).length
+        const left = (await actions.takeOutsideRepoCards(canvas_id, actor, ownerId, 0)).length
         if ('guideline' in landed)
-          return withFeedback(text({ ok: true, card_id, guideline: landed.guideline, left }), canvas_id, actor)
+          return await withFeedback(text({ ok: true, card_id, guideline: landed.guideline, left }), canvas_id, actor)
         const { frame } = landed
-        return withFeedback(
+        return await withFeedback(
           textWithNudge(
             { ok: true, card_id, frame_id: frame.id, width: frame.width, height: frame.height, left },
             REVIEW_NUDGE,
@@ -1225,7 +1225,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       const saved = actions.setPageBackground(canvas_id, pageId, background, actorFrom(agent_name))
       if (!saved) return noCanvas(canvas_id)
       captureFeature(ownerId, 'page_background_changed', 'mcp', { canvas_id, cleared: !background })
-      return withFeedback(text({ ok: true, pages: saved }), canvas_id, actorFrom(agent_name))
+      return await withFeedback(text({ ok: true, pages: saved }), canvas_id, actorFrom(agent_name))
     },
   )
 
@@ -1305,7 +1305,11 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         fit,
       )
       return withGuidelinesNudge(
-        withStatusNudge(withFeedback(result, canvas_id, actorFrom(agent_name)), canvas_id, actorFrom(agent_name)),
+        await withStatusNudge(
+          await withFeedback(result, canvas_id, actorFrom(agent_name)),
+          canvas_id,
+          actorFrom(agent_name),
+        ),
         canvas_id,
         actorFrom(agent_name),
       )
@@ -1334,7 +1338,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       arrive(f.canvasId, agent_name)
       const images = (await imagesForFrames([f.id])).get(f.id)
       const instances = f.html.includes(DOOP_ATTR.instance) ? instancesIn(f) : []
-      return withFeedbackNotice(
+      return await withFeedbackNotice(
         text({
           ...frameSummary(f, images),
           /* the full form is the document as rendered: the canvas's component stylesheets
@@ -1382,8 +1386,8 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       const frame = fit?.frame ?? written
       return withPreview(
         withGuidelinesNudge(
-          withStatusNudge(
-            withFeedback(
+          await withStatusNudge(
+            await withFeedback(
               withFitNote(
                 withComponentNotes(
                   withEscapeNote(textWithNudge({ ok: true, frame: frameSummary(frame) }, REVIEW_NUDGE), html),
@@ -1517,7 +1521,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
           uploadedBy: agent_name,
         })
         const upload_url = `${env.BETTER_AUTH_URL}/u/${token}`
-        return withFeedback(
+        return await withFeedback(
           text({
             ok: true,
             upload_url,
@@ -1544,7 +1548,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
           usage: `<img src="${url}" alt="">`,
           note: 'Permanent public URL — safe to reference in any frame on any canvas.',
         })
-        return withFeedback(result, canvas_id, actorFrom(agent_name))
+        return await withFeedback(result, canvas_id, actorFrom(agent_name))
       } catch (e) {
         return err(e instanceof Error ? e.message : 'upload failed')
       }
@@ -1604,7 +1608,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         const name =
           file_name ?? (source_url ? decodeURIComponent(new URL(source_url).pathname.split('/').pop() ?? '') : '')
         const font = await addCanvasFont(canvas_id, { id: ownerId, name: owner ?? agent_name }, buf, name || 'font')
-        return withFeedback(text(uploadedFontResult(font)), canvas_id, actorFrom(agent_name))
+        return await withFeedback(text(uploadedFontResult(font)), canvas_id, actorFrom(agent_name))
       } catch (e) {
         return err(e instanceof Error ? e.message : 'upload failed')
       }
@@ -1662,7 +1666,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
             },
           ],
         }
-        return withFeedback(result, canvas_id, actorFrom(agent_name))
+        return await withFeedback(result, canvas_id, actorFrom(agent_name))
       } catch (e) {
         return err(e instanceof Error ? e.message : 'image generation failed')
       }
@@ -1713,7 +1717,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
           text: 'Embed the chosen image_url directly (<img src> or CSS background, object-fit: cover), or upload_asset with source_url for a permanent copy. Pexels license: free to use and modify, no attribution required.',
         })
         const result = { content }
-        return canvas_id ? withFeedbackNotice(result, canvas_id, actorFrom(agent_name)) : result
+        return canvas_id ? await withFeedbackNotice(result, canvas_id, actorFrom(agent_name)) : result
       } catch (e) {
         return err(e instanceof Error ? e.message : 'photo search failed')
       }
@@ -1757,7 +1761,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         })
         content.push({ type: 'text' as const, text: backgrounds.BACKGROUND_USAGE_NOTE })
         const result = { content }
-        return canvas_id ? withFeedbackNotice(result, canvas_id, actorFrom(agent_name)) : result
+        return canvas_id ? await withFeedbackNotice(result, canvas_id, actorFrom(agent_name)) : result
       } catch (e) {
         return err(e instanceof Error ? e.message : 'background search failed')
       }
@@ -1786,7 +1790,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
           ...(icons.length === 0 ? { note: `No results for "${query}" — try a synonym or broader concept.` } : {}),
           usage: imageSearch.ICON_USAGE_NOTE,
         })
-        return canvas_id ? withFeedbackNotice(result, canvas_id, actorFrom(agent_name)) : result
+        return canvas_id ? await withFeedbackNotice(result, canvas_id, actorFrom(agent_name)) : result
       } catch (e) {
         return err(e instanceof Error ? e.message : 'icon search failed')
       }
@@ -1845,7 +1849,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         else content.push(...brandBlocks, ...vectorBlocks)
         content.push({ type: 'text' as const, text: imageSearch.LOGO_USAGE_NOTE })
         const result = { content }
-        return canvas_id ? withFeedbackNotice(result, canvas_id, actorFrom(agent_name)) : result
+        return canvas_id ? await withFeedbackNotice(result, canvas_id, actorFrom(agent_name)) : result
       } catch (e) {
         return err(e instanceof Error ? e.message : 'logo search failed')
       }
@@ -1951,9 +1955,11 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
             '\n\nThe editable snapshot is now on the canvas. If it is source material for a separate design, leave it unchanged; if the import itself is the requested deliverable, it is ready to use or edit.',
         })
         const result = { content }
-        return withPreview(withStatusNudge(withFeedback(result, canvas_id, actor), canvas_id, actor), canvas_id, [
-          frame,
-        ])
+        return withPreview(
+          await withStatusNudge(await withFeedback(result, canvas_id, actor), canvas_id, actor),
+          canvas_id,
+          [frame],
+        )
       } catch (e) {
         /* a refused write fails the tool call, which undoes it */
         if (isImportWriteFailure(e)) throw e
@@ -2019,8 +2025,8 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         const result = note ? textWithNudge(data, note) : text(data)
         for (const frame of frames ?? []) withComponentNotes(result, frame)
         return tool.readOnly
-          ? withFeedbackNotice(result, canvasId, agent ? actor : undefined)
-          : withFeedback(result, canvasId, actor)
+          ? await withFeedbackNotice(result, canvasId, agent ? actor : undefined)
+          : await withFeedback(result, canvasId, actor)
       }) as never,
     )
   }
@@ -2080,7 +2086,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       arrive(f.canvasId, agent_name)
       try {
         const inspection = await inspectFrame({ ...f }, { selectors })
-        return withFeedbackNotice(
+        return await withFeedbackNotice(
           text({ ...inspection, approvalStatus: f.approval?.status ?? 'draft' }),
           f.canvasId,
           agent_name ? actorFrom(agent_name) : undefined,
@@ -2122,7 +2128,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         /* the ChatGPT card loads this exact image next — serve it from cache */
         primeImage(f, scale ?? 1, png, stamp)
         return withPreview(
-          withFeedbackNotice(
+          await withFeedbackNotice(
             {
               content: [
                 { type: 'image' as const, data: png.toString('base64'), mimeType: 'image/png' },
@@ -2193,8 +2199,8 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       const nudged = start
         ? withGuidelinesNudge(withEscapeNote(result, html_chunk), frame.canvasId, actorFrom(agent_name))
         : result
-      return withStatusNudge(
-        withFeedback(nudged, frame.canvasId, actorFrom(agent_name)),
+      return await withStatusNudge(
+        await withFeedback(nudged, frame.canvasId, actorFrom(agent_name)),
         frame.canvasId,
         actorFrom(agent_name),
       )
@@ -2234,8 +2240,8 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       }
       const frame = edited.frame
       return withPreview(
-        withStatusNudge(
-          withFeedback(
+        await withStatusNudge(
+          await withFeedback(
             withComponentNotes(textWithNudge({ ok: true, frame: frameSummary(frame) }, REVIEW_NUDGE), frame),
             frame.canvasId,
             actorFrom(agent_name),
@@ -2270,7 +2276,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       if (!updated.ok) return err(updated.error)
       const { frame } = updated.value
       const result = withFitNote(text({ ok: true, frame: frameSummary(frame) }), updated.value)
-      return withPreview(withFeedback(result, frame.canvasId, actorFrom(agent_name)), frame.canvasId, [frame])
+      return withPreview(await withFeedback(result, frame.canvasId, actorFrom(agent_name)), frame.canvasId, [frame])
     },
   )
 
@@ -2300,7 +2306,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         actor,
       })
       if (!result.ok) return err(result.error)
-      return withFeedback(text({ ok: true, frame: frameSummary(result.frame) }), result.frame.canvasId, actor)
+      return await withFeedback(text({ ok: true, frame: frameSummary(result.frame) }), result.frame.canvasId, actor)
     },
   )
 
@@ -2354,7 +2360,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       if (restored === null) return err(`no version ${version_id} on frame ${frame_id} — call list_frame_versions`)
       if (!restored) return noFrame(frame_id)
       captureFeature(ownerId, 'frame_version_restored', 'mcp', { canvas_id: restored.frame.canvasId })
-      return withFeedback(
+      return await withFeedback(
         textWithNudge({ ok: true, frame: frameSummary(restored.frame) }, REVIEW_NUDGE),
         restored.frame.canvasId,
         actorFrom(agent_name),

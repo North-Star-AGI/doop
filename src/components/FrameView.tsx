@@ -561,10 +561,12 @@ export const FrameView = memo(function FrameView({
           if (move) drag?.move(move)
           if (released) drag?.up()
         },
-        (selector) => {
-          /* a double-click on a picked group goes into it, else edits */
+        (selector, picked) => {
+          /* a double-click on a picked group goes into it, else edits. The
+             browser's own dblclick may have gone in already: from the pick
+             the press saw, both go to the same layer */
           const at = designOffset(e, frame.rotation)
-          void enterGroup(at).then((entered) => {
+          void enterGroup(at, picked).then((entered) => {
             if (!entered) void enterElementEdit({ selector })
           })
         },
@@ -811,14 +813,14 @@ export const FrameView = memo(function FrameView({
       let snapped = free ? { ...raw, guides: [] } : snapFrame(mode, raw, others, zoom, visibleGuides(), handle)
       /* with Shift the ratio wins: the snapped axis leads, the other follows */
       if (mode === 'resize' && keepRatio && !free) snapped = keepRatioAfterSnap(handle, from, raw, snapped)
-      useStore.getState().setSnapGuides(snapped.guides)
+      /* the guides and every frame of the group change in one store update: each one
+         has every subscriber on the canvas check again */
       if (mode === 'move') {
         /* the snapped delta of the dragged frame moves the whole group */
         const sdx = snapped.x - orig.x
         const sdy = snapped.y - orig.y
-        for (const g of group) {
-          useStore.getState().patchFrameLocal(g.id, { x: g.orig.x + sdx, y: g.orig.y + sdy })
-        }
+        const patches = Object.fromEntries(group.map((g) => [g.id, { x: g.orig.x + sdx, y: g.orig.y + sdy }]))
+        useStore.getState().patchFramesLocal(patches, snapped.guides)
       } else {
         const { x, y, width, height } = snapped
         if (imageAtPress && imageSrc) {
@@ -834,9 +836,9 @@ export const FrameView = memo(function FrameView({
              a render later, which drew a crop against the old size, a jitter */
           flushSync(() => {
             setImageDrag({ src: imageSrc, box, style: imageStyle })
-            useStore.getState().patchFrameLocal(frame.id, { x, y, width, height })
+            useStore.getState().patchFramesLocal({ [frame.id]: { x, y, width, height } }, snapped.guides)
           })
-        } else useStore.getState().patchFrameLocal(frame.id, { x, y, width, height })
+        } else useStore.getState().patchFramesLocal({ [frame.id]: { x, y, width, height } }, snapped.guides)
       }
       const live = useStore.getState().canvas?.frames ?? []
       for (const g of group) {
@@ -1943,8 +1945,8 @@ export const FrameView = memo(function FrameView({
   /* a script in the document it shows, a component's framework script included */
   const canEdit = !!frame.html && !stream && !frame.locked && !readOnly && !/<script/i.test(composed)
 
-  async function enterGroup(at: { x: number; y: number }): Promise<boolean> {
-    const selected = pickedHere()
+  /* `selected`: the picked layers to go in from, the ones picked now unless given */
+  async function enterGroup(at: { x: number; y: number }, selected = pickedHere()): Promise<boolean> {
     if (!selected.length) return false
     /* the double-click's own second press; a press started while the frame answers is another */
     const press = elementMove.press()

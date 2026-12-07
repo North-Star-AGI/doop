@@ -257,7 +257,8 @@ export async function deleteAutomation(ownerId: string, id: string): Promise<boo
   if (!canceled) return false
   for (const run of canceled) {
     const step = run.state?.steps[run.state.stepIndex]
-    if (step && run.state?.taskId) actions.failCard(step.canvasId, run.state.taskId, 'The automation was deleted')
+    if (!step || !run.state?.taskId) continue
+    await actions.failCard(step.canvasId, run.state.taskId, 'The automation was deleted')
   }
   return true
 }
@@ -416,7 +417,7 @@ async function queueAgent(
       })
     })
     committed = true
-    actions.publishQueuedCard(step.canvasId, card)
+    await actions.publishQueuedCard(step.canvasId, card)
     const { onFeedback } = await import('./resident.ts')
     onFeedback(step.canvasId)
   } finally {
@@ -528,7 +529,9 @@ export async function advanceRun(id: string): Promise<void> {
     } catch (error) {
       if (state.taskId) {
         const step = state.steps[state.stepIndex]
-        if (step) actions.failCard(step.canvasId, state.taskId, 'The automation stopped')
+        if (step) {
+          await actions.failCard(step.canvasId, state.taskId, 'The automation stopped')
+        }
       }
       await save({
         status: 'failed',

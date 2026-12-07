@@ -11,6 +11,7 @@ import {
   jsonb,
   customType,
 } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
 import { open, seal } from '../secretBox.ts'
 import type { CanvasGuide, CanvasPageInfo, FrameApproval } from '../../shared/types.ts'
 import type { AutomationRunState, AutomationTrigger, Schedule, Step } from '../../shared/automations.ts'
@@ -399,7 +400,14 @@ export const tasks = pgTable(
     /** a card's agent answer: the latest run's closing words */
     reply: text('reply'),
   },
-  (t) => [index('tasks_canvas_idx').on(t.canvasId)],
+  (t) => [
+    /* a canvas's newest tasks, read when it opens and for the home list */
+    index('tasks_canvas_idx').on(t.canvasId, t.startedAt),
+    /* the unfinished ones: the home list's active tasks, Live Activities, waiting cards */
+    index('tasks_open_idx')
+      .on(t.canvasId)
+      .where(sql`${t.endedAt} is null`),
+  ],
 )
 
 export const feedback = pgTable(
@@ -428,7 +436,7 @@ export const feedback = pgTable(
     /** the closing words of the run that handled it */
     reply: text('reply'),
   },
-  (t) => [index('feedback_canvas_idx').on(t.canvasId)],
+  (t) => [index('feedback_canvas_idx').on(t.canvasId, t.at)],
 )
 
 export const comments = pgTable(
@@ -655,8 +663,9 @@ export const components = pgTable(
 )
 
 /** A component's earlier states, one row per revision: inserted once, never updated, and
- *  pruned to the newest `MAX_COMPONENT_HISTORY` per component. Mirrored in memory as
- *  `ComponentDef.history`, because merging a stale save needs them synchronously. */
+ *  pruned to the newest `MAX_COMPONENT_HISTORY` per component. Read into memory per canvas as
+ *  `ComponentDef.history` when a write or a history read first needs them (`store.loadRevisions`),
+ *  because merging a stale save needs them synchronously. */
 export const componentRevisions = pgTable(
   'component_revisions',
   {
@@ -810,7 +819,8 @@ export const activity = pgTable(
     frameId: text('frame_id'),
     at: bigint('at', { mode: 'number' }).notNull(),
   },
-  (t) => [index('activity_canvas_idx').on(t.canvasId)],
+  /* a canvas's newest lines are read in order, never all of them (persist.readActivity) */
+  (t) => [index('activity_canvas_at_idx').on(t.canvasId, t.at)],
 )
 
 /* free-tier metering: how many resident-team tasks each user has initiated */

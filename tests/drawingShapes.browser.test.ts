@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { findBrowserPath } from '../server/screenshot'
-import { editingFrame, frameBarrier, screenshotPath } from './browser'
+import { editingFrame, frameBarrier, nextFrames, screenshotPath } from './browser'
 import {
   drag,
   drawingPage,
@@ -227,6 +227,23 @@ describe.skipIf(!findBrowserPath())('drawing on the canvas', { timeout: 30_000 }
   const stageCursor = () =>
     page.$eval('.stage', (el) => decodeURIComponent(getComputedStyle(el).cursor).match(/data-cursor='([^']+)'/)?.[1])
 
+  /* the snap reach is 8 screen px, so a zoom alone, the pointer still, can
+     take the badge off the first anchor and give it back */
+  it('updates the pen badge when the zoom changes under a still pointer', async () => {
+    await page.evaluate(() => window.drawingHarness.viewport({ x: 40, y: 20, zoom: 1 }))
+    await page.click('[aria-label="Vector path"]')
+    await page.mouse.click(220, 250)
+    await page.mouse.click(420, 250)
+    await page.mouse.click(420, 450)
+    await page.mouse.move(226, 250)
+    await page.waitForSelector('[data-path-snap="close"]')
+    expect(await stageCursor()).toBe('pen-close')
+    await page.evaluate(() => window.drawingHarness.viewport({ x: 40, y: 20, zoom: 2 }))
+    await expect.poll(stageCursor).toBe('pen')
+    await page.evaluate(() => window.drawingHarness.viewport({ x: 40, y: 20, zoom: 1 }))
+    await expect.poll(stageCursor).toBe('pen-close')
+  })
+
   it('snaps to intermediate anchors and lets Alt place a point freely', async () => {
     await page.click('[aria-label="Vector path"]')
     expect(await stageCursor()).toBe('pen')
@@ -322,6 +339,36 @@ describe.skipIf(!findBrowserPath())('drawing on the canvas', { timeout: 30_000 }
     await page.keyboard.press('Escape')
     expect(await page.$('[data-path-editor]')).toBeNull()
     expect(saved[0]!.html).not.toContain('data-v-path-hidden')
+  })
+
+  /* the editor's marks and hit areas are sized in screen px through --zoom,
+     so they keep their size at any zoom without the editor reading it */
+  it('keeps the path editor marks at their screen size at 25%, 100% and 400%', async () => {
+    await page.click('[aria-label="Vector path"]')
+    await drag([220, 300], [220, 220])
+    await drag([420, 300], [420, 380])
+    await page.mouse.click(420, 450)
+    await page.keyboard.press('Enter')
+    await waitForFrames(1)
+    await visibleDrawing('Vector path')
+    await page.mouse.click(320, 300, { count: 2, delay: 60 })
+    await editorPoint(0, 'handleOut')
+    for (const zoom of [0.25, 1, 4]) {
+      await page.evaluate((zoom) => window.drawingHarness.viewport({ x: 40, y: 20, zoom }), zoom)
+      await nextFrames(page)
+      const sizes = await page.evaluate((zoom) => {
+        const box = (selector: string) => document.querySelector(selector)!.getBoundingClientRect().width
+        const stroke = (selector: string) => parseFloat(getComputedStyle(document.querySelector(selector)!).strokeWidth)
+        return {
+          anchor: box('[data-path-edit-anchor="0"]'),
+          handle: box('[data-path-handle="0-handleOut"]'),
+          hit: stroke('[data-path-segment]') * zoom,
+        }
+      }, zoom)
+      expect(sizes.anchor).toBeCloseTo(18, 0)
+      expect(sizes.handle).toBeCloseTo(18, 0)
+      expect(sizes.hit).toBeCloseTo(10, 1)
+    }
   })
 
   it('selects asymmetric handles and anchors without changing the path or saving', async () => {

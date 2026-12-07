@@ -470,6 +470,12 @@ fn main() {
             let builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::External(first_url))
                     .initialization_script(&desktop_marker)
+                    // Files dropped from the desktop (an image onto the
+                    // canvas, a font, an import) are handled by the page's own
+                    // HTML5 drop listeners. Tauri's handler would swallow
+                    // them: on Windows WebView2 then never fires `drop`, and
+                    // nothing here listens to Tauri's drag-drop events.
+                    .disable_drag_drop_handler()
                     .on_download(move |_webview, event| {
                         match event {
                             DownloadEvent::Requested { url, destination } => {
@@ -548,6 +554,11 @@ fn main() {
                     .inner_size(1440.0, 900.0)
                     .min_inner_size(900.0, 600.0)
                     .on_navigation(move |url| {
+                        // A file dropped where no page listener takes it would
+                        // load in place of the app, which has no Back button.
+                        if url.scheme() == "file" {
+                            return false;
+                        }
                         let in_app = match (url.scheme(), url.host_str()) {
                             ("mailto" | "tel", _) => false,
                             (_, Some(host)) => app_hosts.iter().any(|h| h == host),

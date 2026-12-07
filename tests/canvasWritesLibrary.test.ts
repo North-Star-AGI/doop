@@ -5,6 +5,7 @@ import type { Actor, ServerMessage } from '../shared/types'
 vi.mock('../server/db/persist.ts', () => ({
   saveTask: () => {},
   saveActivity: () => {},
+  saveCanvasAccess: () => {},
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},
@@ -12,6 +13,7 @@ vi.mock('../server/db/persist.ts', () => ({
   saveFrameVersion: () => {},
   deleteFrame: () => {},
   frameWritePending: () => false,
+  componentWritePending: () => false,
   getFrameVersion: async () => undefined,
   saveToken: () => {},
   deleteToken: () => {},
@@ -21,6 +23,8 @@ vi.mock('../server/db/persist.ts', () => ({
   deleteLibraryComponent: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
+  readComments: async () => [],
+  hasOpenAgentComments: async () => false,
   saveDecision: () => {},
   saveProposal: () => {},
 }))

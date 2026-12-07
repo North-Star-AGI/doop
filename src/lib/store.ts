@@ -5,6 +5,7 @@ import { sortByStack } from '../../shared/frameStack'
 import { sourceOf, type SharedComponent } from '../../shared/frameCompose'
 import type { DesignToken } from '../../shared/designTokens'
 import type { AgentRole } from '../../shared/agents'
+import { ACTIVITY_SHOWN } from '../../shared/types'
 import type {
   ActivityItem,
   AgentTask,
@@ -56,6 +57,10 @@ export interface State {
    *  everything that reads the roster (every FrameView among them). */
   peerViewports: Record<string, PeerViewport>
   activity: ActivityItem[]
+  /** the Activity tab has read the canvas's lines since the room last joined */
+  activityRead: boolean
+  /** counts the room's joins: a read answered for an earlier one is dropped */
+  activityJoin: number
   /** agent task history (newest first) — every set_status becomes a task */
   tasks: AgentTask[]
   /** human feedback on tasks (newest first) */
@@ -229,7 +234,10 @@ export interface State {
   /** camera write that keeps the follow alive — only the follow loop uses it */
   setViewportFollowing(v: Viewport): void
   setStatus(clientId: string, status: string | null): void
-  setActivity(items: ActivityItem[]): void
+  /** the room (re)joined: the Activity tab reads the canvas's lines again when shown */
+  resetActivity(): void
+  /** the lines the Activity tab read during join `join`, joined to those the room sent meanwhile */
+  takeActivity(items: ActivityItem[], join: number): void
   pushActivity(item: ActivityItem): void
   setTasks(tasks: AgentTask[]): void
   upsertTask(task: AgentTask): void
@@ -241,6 +249,9 @@ export interface State {
    *  loaded page it lands on is loaded no more until it is read again */
   upsertFrame(f: Frame | WireFrame): void
   patchFrameLocal(frameId: string, patch: Partial<Frame>): void
+  /** several frames patched (keyed by id) and, when given, the snap guides set, in one store
+   *  update: a drag step moves its whole group without every subscriber checking once per frame */
+  patchFramesLocal(patches: Readonly<Record<string, Partial<Frame>>>, snapGuides?: SnapGuide[]): void
   removeFrame(frameId: string): void
   renameCanvasLocal(name: string): void
   closeSharingLocal(): void
@@ -402,6 +413,8 @@ export const useStore = create<State>((set, get) => ({
   cursors: {},
   peerViewports: {},
   activity: [],
+  activityRead: false,
+  activityJoin: 0,
   tasks: [],
   feedback: [],
   comments: [],
@@ -622,9 +635,19 @@ export const useStore = create<State>((set, get) => ({
       if (!p) return {}
       return { presences: { ...s.presences, [clientId]: { ...p, status: status ?? undefined } } }
     }),
-  setActivity: (activity) => set({ activity }),
+  resetActivity: () => set((s) => ({ activity: [], activityRead: false, activityJoin: s.activityJoin + 1 })),
+  takeActivity: (items, join) =>
+    set((s) => {
+      /* asked before the room joined again: lines sent while it was away may be missing */
+      if (join !== s.activityJoin) return {}
+      const known = new Set(s.activity.map((a) => a.id))
+      const joined = [...s.activity, ...items.filter((a) => !known.has(a.id))].sort((a, b) => b.at - a.at)
+      return { activity: joined.slice(0, ACTIVITY_SHOWN), activityRead: true }
+    }),
   pushActivity: (item) =>
-    set((s) => (s.activity.some((a) => a.id === item.id) ? {} : { activity: [item, ...s.activity].slice(0, 100) })),
+    set((s) =>
+      s.activity.some((a) => a.id === item.id) ? {} : { activity: [item, ...s.activity].slice(0, ACTIVITY_SHOWN) },
+    ),
   setTasks: (tasks) => set({ tasks }),
   upsertTask: (task) =>
     set((s) => {
@@ -680,12 +703,23 @@ export const useStore = create<State>((set, get) => ({
           : {}),
       }
     }),
-  patchFrameLocal: (frameId, patch) =>
+  patchFrameLocal: (frameId, patch) => get().patchFramesLocal({ [frameId]: patch }),
+  patchFramesLocal: (patches, snapGuides) =>
     set((s) => {
-      if (!s.canvas) return {}
-      const local = asSource(patch, s.canvas.components)
-      const frames = s.canvas.frames.map((f) => (f.id === frameId ? { ...f, ...local } : f))
-      return { canvas: { ...s.canvas, frames: 'z' in patch ? sortByStack(frames) : frames } }
+      /* no guides before and none now keeps the array, so the guide layer does not render again */
+      const guides = snapGuides && (snapGuides.length || s.snapGuides.length) ? { snapGuides } : {}
+      const { canvas } = s
+      if (!canvas) return guides
+      const locals = new Map<string, Partial<Frame>>()
+      for (const [frameId, patch] of Object.entries(patches)) {
+        locals.set(frameId, asSource(patch, canvas.components))
+      }
+      const frames = canvas.frames.map((f) => {
+        const local = locals.get(f.id)
+        return local ? { ...f, ...local } : f
+      })
+      const restack = Object.values(patches).some((patch) => 'z' in patch)
+      return { canvas: { ...canvas, frames: restack ? sortByStack(frames) : frames }, ...guides }
     }),
   removeFrame: (frameId) =>
     set((s) => {

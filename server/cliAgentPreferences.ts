@@ -45,15 +45,26 @@ export async function getCliAgentPreferences(userId: string): Promise<CliAgentPr
   return preferences
 }
 
+/**
+ * Save the settings given and leave the rest of the row as it is, in one statement: a request
+ * that sends the model list alone (the desktop's refresh) cannot write back an on/off or a model
+ * it read before someone changed it. Answers the row as it now is.
+ */
 export async function saveCliAgentPreference(
   userId: string,
   agent: CliAgentId,
-  preference: CliAgentPreference,
+  changes: Partial<CliAgentPreference>,
 ): Promise<CliAgentPreference> {
-  const normalized = normalizeCliAgentPreference(preference)
-  await db
+  const fresh = normalizeCliAgentPreference({ ...NO_CLI_AGENT, ...changes })
+  const set: Partial<CliAgentPreference> = {}
+  if (changes.enabled !== undefined) set.enabled = fresh.enabled
+  if (changes.model !== undefined) set.model = fresh.model
+  if (changes.models !== undefined) set.models = fresh.models
+  if (Object.keys(set).length === 0) return (await getCliAgentPreferences(userId))[agent]
+  const [row] = await db
     .insert(cliAgentPreferences)
-    .values({ userId, agent, ...normalized })
-    .onConflictDoUpdate({ target: [cliAgentPreferences.userId, cliAgentPreferences.agent], set: normalized })
-  return normalized
+    .values({ userId, agent, ...fresh })
+    .onConflictDoUpdate({ target: [cliAgentPreferences.userId, cliAgentPreferences.agent], set })
+    .returning()
+  return normalizeCliAgentPreference(row ?? fresh)
 }

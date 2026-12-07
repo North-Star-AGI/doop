@@ -92,6 +92,30 @@
 
 What both sides need goes in `shared/`. `tests/`, `scripts/` and the other folders are not checked.
 
+## React and the store
+
+Every `useStore` selector runs on every store update, a camera step or a peer's cursor among them, and its
+component renders whenever the value is new. So:
+
+1. A store read returns a primitive or something the store already holds, never a new array or object (`?? []`,
+   `.filter`, `.map`, a literal). Derive the answer inside the selector (FrameView's `selectedIds.includes(id)`,
+   `penCursor` in `CanvasDrawing.tsx`) or join it to a string key (LayersPanel's picked keys); an empty fallback is
+   a module constant (`NO_THEMES` in `src/lib/frameCompose.ts`).
+2. Nothing above a leaf reads state that changes at pointer, camera or stream speed (`viewport`, `cursors`,
+   `peerViewports`, `commentDrag`, `snapGuides`). Write the DOM from `useStore.subscribe` (Stage's camera,
+   `Rulers`), or size a mark with `--zoom` (`screenPx` in `src/lib/layoutZoom.ts`, `Cursors`).
+3. State set on pointermove, wheel or requestAnimationFrame lives in the smallest child that draws it, or in a ref,
+   never in Stage, CanvasPage, FrameView or LayersPanel (`PrototypeAnchorPreview`'s drag).
+4. A component repeated per item (frame, row, pin) reads only its own item by id and is `memo`'d, and its parent
+   passes it stable props (`FrameView`).
+5. A closed menu or popover reads the store only inside its open content (`ElementContextMenu`,
+   `FrameContextMenu`).
+6. A module-level cache of frame HTML or parsed trees is bounded and drops what the canvas no longer shows
+   (`shownDocuments` in `src/lib/frameBridge.ts`).
+
+A fix guards against coming back with a render-count test: `tests/renderCounts.ts` counts a component's renders
+during a gesture, and the test asserts it stays still.
+
 ## Markup attributes
 
 Every `data-doop-*` attribute name comes from `DOOP_ATTR` in `shared/doopAttrs.ts`, with a line on what each

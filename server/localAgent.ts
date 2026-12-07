@@ -19,6 +19,7 @@ import { store } from './store.ts'
 import { canEditCanvas } from './access.ts'
 import { isBanned } from './auth.ts'
 import { onFeedback } from './resident.ts'
+import { canvasesWithWaitingWork } from './actions.ts'
 
 export const localAgentRouter = Router()
 /* an alias or a pinned claude-* id (the shell checks the shape again before
@@ -92,21 +93,22 @@ localAgentRouter.put('/cli/:agent', (req, res, next) => {
   const userId = req.user!.id
   void (async () => {
     if (parsed.data.enabled === false) await localAgentRuns.cancel(userId, agent)
-    const { [agent]: stored } = await getCliAgentPreferences(userId)
-    const saved = await saveCliAgentPreference(userId, agent, {
-      enabled: parsed.data.enabled ?? stored.enabled,
-      model: parsed.data.model ?? stored.model,
-      models: parsed.data.models ?? stored.models,
-    })
+    /* only what the request sent: the save leaves the other settings as the row has them */
+    const saved = await saveCliAgentPreference(userId, agent, parsed.data)
     res.json({ ...saved, online: localAgentRuns.online(userId, agent) })
     wake(userId)
   })().catch(next)
 })
 
-/** Re-run the resident on every canvas this person can edit: a connection
- *  that just came on can make their queued work runnable. */
+/** Re-run the resident on every canvas this person can edit that has work waiting: a
+ *  connection that just came on can make their queued work runnable. */
 export function wake(userId: string) {
-  for (const canvas of store.canvases.values()) if (canEditCanvas(userId, canvas)) onFeedback(canvas.id)
+  const editable = [...store.canvases.values()].filter((canvas) => canEditCanvas(userId, canvas))
+  canvasesWithWaitingWork(editable.map((canvas) => canvas.id))
+    .then((waiting) => {
+      for (const canvasId of waiting) onFeedback(canvasId)
+    })
+    .catch((error: unknown) => console.error('[local agent] could not look for waiting work', error))
 }
 
 // POST: polling claims a run and is prohibited in read-only impersonation sessions.

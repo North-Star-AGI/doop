@@ -1,12 +1,15 @@
+import { activityOf, saveActivity } from './support/activityLog.ts'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
+  saveCanvasAccess: () => {},
   saveCanvas: () => {},
   refreshAssetRefs: () => {},
   saveFrame: () => {},
-  saveActivity: () => {},
+  saveActivity: (...args: Parameters<typeof saveActivity>) => saveActivity(...args),
   saveFrameVersion: () => {},
   saveTask: () => {},
   saveComponent: () => {},
@@ -29,7 +32,6 @@ vi.mock('../server/workspaces.ts', async (original) => ({
 
 import { buildMcpServer } from '../server/mcp.ts'
 import { store } from '../server/store.ts'
-import { getActivity } from '../server/actions.ts'
 import { unpublishLibrary } from '../server/componentLibrary.ts'
 
 /* The workspace library as an agent meets it: the same tools the resident
@@ -297,7 +299,7 @@ describe('workspace library tools', () => {
         'library_update_available',
       )
       /* one line on each canvas that names the library it came from */
-      expect(getActivity(consumer.id).filter((item) => item.message.includes('“Design system”'))).toHaveLength(1)
+      expect(activityOf(consumer.id).filter((item) => item.message.includes('“Design system”'))).toHaveLength(1)
     }
     expect(store.getComponents(theirs.id)[0]!.template).toContain('Title')
     expect((await call('publish_library', { canvas_id: library.id })).data.used_by).toEqual([
