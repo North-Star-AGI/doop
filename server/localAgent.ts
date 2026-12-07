@@ -92,12 +92,8 @@ localAgentRouter.put('/cli/:agent', (req, res, next) => {
   const userId = req.user!.id
   void (async () => {
     if (parsed.data.enabled === false) await localAgentRuns.cancel(userId, agent)
-    const { [agent]: stored } = await getCliAgentPreferences(userId)
-    const saved = await saveCliAgentPreference(userId, agent, {
-      enabled: parsed.data.enabled ?? stored.enabled,
-      model: parsed.data.model ?? stored.model,
-      models: parsed.data.models ?? stored.models,
-    })
+    /* only what the request sent: the save leaves the other settings as the row has them */
+    const saved = await saveCliAgentPreference(userId, agent, parsed.data)
     res.json({ ...saved, online: localAgentRuns.online(userId, agent) })
     wake(userId)
   })().catch(next)
