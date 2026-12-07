@@ -2087,6 +2087,20 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   tables (`tasks_open_idx`, `tasks_canvas_idx` and `feedback_canvas_idx` on time, migration 0070).
   `/healthz/store` counts the canvases holding each. Tests: `commentsOnDemand.server.test.ts`,
   `tasksOnDemand.server.test.ts`.
+- Unexpected failures (`server/errorReports.ts`, `shared/routePattern.ts`, `src/lib/apiFailures.ts`): `reportError`
+  logs an error a request ran into, or a background failure that loses work (a row write given up), with its
+  route, person and canvas, and with `POSTHOG_KEY` set sends it to PostHog error tracking as `$exception`: name,
+  message cut short and stack, never a body, header, query string or frame HTML. The route is the pattern
+  (`/api/canvases/:id/pages/:id/duplicate`, `routePattern`, whose list of fixed paths a test holds to every path
+  the browser calls and every router mount). A refusal (a 4xx, a spent work budget, a busy renderer) is not
+  reported, one error repeating is reported once per five minutes, and all of them at most 60 a minute. The
+  browser sends `api_request_failed` for an API call that got a 5xx or no answer (not a 503 with `Retry-After`).
+  Tests: `errorReports.test.ts`, `routePattern.test.ts`, `apiFailures.test.ts`, `routeRejections.test.ts`.
+- `bun run local` (`scripts/local/`, the `local-app` skill): a running copy of the app per name at
+  `http://<name>.doop.localhost:<port>`, its database and uploads in `~/.doop-local/<name>/`, seeded
+  (`scripts/local/seeds/`) and signed in through a one-time link (`src/lib/localSignIn.ts`, only in a dev
+  server or a build made with `VITE_LOCAL_SIGN_IN=true`). `up`, `sign-in`, `status`, `down`. Tests:
+  `localSignIn.test.ts`.
 - Memory log (`server/memoryLog.ts`): every five minutes one line with the heap, RSS and what the store has loaded.
 - `bun run bench` (`scripts/bench/`): seeds a database, boots the server on it and times a set of scenarios
   (opening pages, writes, reads) with its CPU and memory, as a baseline to compare a change against.
