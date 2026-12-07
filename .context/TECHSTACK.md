@@ -2076,6 +2076,17 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   a canvas's newest `ACTIVITY_SHOWN` from the table when it is shown (`GET /api/canvases/:id/activity`, view role;
   index `activity_canvas_at_idx`, migration 0069) and the room sends the lines that follow; the home feed reads the
   newest lines of the person's canvases in one query. Tests: `activityOnDemand.server.test.ts`.
+- Comments, agent tasks and feedback follow the open canvas (`server/actions.ts`): boot reads none of them. A
+  canvas's comments are read the first time something asks (`actions.comments`, the room join, the comment routes)
+  and its tasks and feedback with the canvas itself (`store.keepPerCanvas`, read by `store.loadContent`, which
+  every frame load, the join and the routes that read no frame HTML await); both leave memory once the canvas is
+  idle (`store.isBusy`), unless a write of theirs has not landed. Work the last process left half done is settled
+  in the tables at boot (`persist.settleInterruptedWork`: open status tasks close, claimed cards and taken
+  feedback fail, retryable). What is asked across canvases (task summaries for a list, which canvases have work
+  waiting: `readTaskSummaries`, `canvasesWithOpenTasks`, `canvasesWithWaiting*` in `persist.ts`) reads the
+  tables (`tasks_open_idx`, `tasks_canvas_idx` and `feedback_canvas_idx` on time, migration 0070).
+  `/healthz/store` counts the canvases holding each. Tests: `commentsOnDemand.server.test.ts`,
+  `tasksOnDemand.server.test.ts`.
 - Memory log (`server/memoryLog.ts`): every five minutes one line with the heap, RSS and what the store has loaded.
 - `bun run bench` (`scripts/bench/`): seeds a database, boots the server on it and times a set of scenarios
   (opening pages, writes, reads) with its CPU and memory, as a baseline to compare a change against.
