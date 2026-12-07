@@ -22,6 +22,7 @@ import { asset } from './doop/assets.ts'
 import { createContext, type Context, type Flags, type Outcome } from './doop/context.ts'
 import { CliError, EXIT, usage } from './doop/errors.ts'
 import { diff, frames } from './doop/frames.ts'
+import { IMPORT_USAGE, importDesign } from './doop/importDesign.ts'
 import { expand, exportFrames, inspect, screenshot } from './doop/look.ts'
 import { call, guide, init, tools } from './doop/raw.ts'
 import { canvases, link, login, logout, status, whoami } from './doop/session.ts'
@@ -123,6 +124,11 @@ const COMMANDS: Record<string, Command> = {
       'doop tokens pull [--format json|css|tailwind|markdown] [-o file]',
       'doop tokens push <tokens.json> [--prune]',
     ],
+  },
+  import: {
+    run: importDesign,
+    summary: 'designs from Paper or JSX files -> frames, converted without a model',
+    usage: IMPORT_USAGE,
   },
   asset: { run: asset, summary: 'upload images, get URLs', usage: ['doop asset upload <file or URL>…'] },
   tools: { run: tools, summary: 'every MCP tool, or one in full', usage: ['doop tools [name]'] },

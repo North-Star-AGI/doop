@@ -255,6 +255,40 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
     lists them, and `doop guide` prints the CLI's own primer (`cli/doop/primer.ts`) ahead of the agent guide.
     `doop init` writes a marked block into `AGENTS.md` and, in a repository set up for Claude or with
     `--skill`, `.claude/skills/doop/SKILL.md`.
+  - `doop import` (`cli/doop/importDesign.ts`, `shared/jsxToHtml.ts`, `cli/doop/mcpPeer.ts`; a proof of concept):
+    designs made elsewhere land as frames, converted by rule, with no model. `import jsx <file>…` takes static JSX;
+    `import paper [artboard…]` reads a Paper file through Paper's own MCP server as a plain JSON-RPC client:
+    `get_basic_info`, `get_jsx` (inline styles, no node ids) per artboard, then `get_tokens`. Which Paper:
+    `PAPER_MCP` (a command or an http URL), else the remote server this machine signed in to, else `paper mcp`,
+    the desktop app's bridge. `doop import paper-login` (`cli/doop/paperAuth.ts`) signs in to the remote
+    `https://mcp.paper.design`: the CLI registers itself with Paper's login server (RFC 7591), prints the device
+    grant's code and link (RFC 8628) and polls. Paper's device grant ignores `resource` and answers a token for
+    its own login client, which the MCP server refuses, so the CLI at once trades the refresh token for one made
+    out to the server; tokens last five minutes and are renewed before use, kept in `paper.json` (0600) beside the
+    Doop credentials, and go to Paper alone. `paper-logout` forgets them; `PAPER_TOKEN` is a token brought along.
+    `PAPER_FILE` names the file (name or id), needed where none is open, as on the remote server. Paper's designs
+    name its tokens as `var(--…)` and its eleven token types are Doop's, so the tokens the imported artboards
+    name are created on the canvas first (`create_tokens`; one the canvas already has is kept, and said when its
+    value differs). `get_basic_info` lists 100 artboards at most; past that the rest are read as the page root's
+    other children (`get_children`), sized from their own markup. Paper rations MCP calls (a weekly
+    limit on its free plan), so the CLI asks as little as it takes (`cli/doop/paperCache.ts`,
+    `paper-cache.json` beside the credentials): a file named by id or link needs no lookup, a file's name,
+    artboards and tokens are remembered, tokens the canvas already has are not asked for, and an artboard imported
+    by name from a file read before is the one `get_jsx` call. The artboard list is asked for again when a name
+    is not in it, when everything is imported and under `PAPER_REFRESH=1`; tokens when the hash Paper sends with
+    every answer has moved. When Paper stops answering part way, what was read is still imported, the rest is
+    said, and the exit code is 1. `jsxToHtml` writes the HTML React DOM would render for the JSX
+    without running it (literal attributes and `style` objects only; a variable, call, component or spread is a
+    `JsxError` naming the line); pictures (`src`, `url(…)`, http or `data:`) are fetched by the CLI and put in the
+    asset store through the upload ticket; each design is one `POST /api/v1/canvases/:id/frames` at its own size;
+    `-o <dir>` writes the HTML (tokens as a `:root` block) and creates nothing. Run against the real remote
+    server on 2026-12-07 (sign-in, one artboard to `-o`); the `get_children` path has not been. Against Paper's
+    own PNG export a converted artboard on doop.design has the same layout, card colours one step in 255 apart
+    and its Inter Tight headings drawn a little heavier. Not yet: the Tailwind form of `get_jsx`, fonts that are
+    not on the hosted roster (Inter Tight), image fills (`get_fill_image`) and components. Tests:
+    `jsxToHtml.test.ts` (markup against React's server renderer), `paperImport.server.test.ts` (a stand-in Paper
+    answering in Paper's shapes, `tests/fixtures/paper/fakePaper.mjs`, over stdio and behind a stand-in login
+    server; each landed frame compared pixel for pixel with React's render of the same JSX in the same Chromium).
   - Ids are nanoid's ten characters, so one in 64 starts with a dash: `parseCommandLine` (`cli/doop/args.ts`)
     reads an id-shaped word that is no option's spelling as an argument, or as the value of the option before it,
     where `parseArgs` alone refused it as an unknown option. Tests: `doopCliArgs.test.ts`.
