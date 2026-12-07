@@ -97,7 +97,7 @@ async function chromeMask(page: Page): Promise<Mask> {
  *  second, and return when the last one was; null when `capMs` ran out first. */
 async function waitDocs(page: Page, since: number, capMs: number): Promise<number | null> {
   const deadline = Date.now() + capMs
-  let stableSince = 0
+  let stableSince = Date.now()
   let lastCount = -1
   while (Date.now() < deadline) {
     const s = await page.evaluate(() => {
@@ -110,11 +110,11 @@ async function waitDocs(page: Page, since: number, capMs: number): Promise<numbe
         last: Math.max(0, ...times.map((t) => t ?? 0)),
       }
     })
-    if (s.count && s.ready === s.count) {
-      if (s.count !== lastCount) stableSince = Date.now()
-      if (Date.now() - stableSince >= 1000) return s.last - since
-    }
+    /* the second counts from the last frame to mount, ready or not: one that mounted unready and is ready at the
+       next look has not been there a second */
+    if (s.count !== lastCount) stableSince = Date.now()
     lastCount = s.count
+    if (s.count && s.ready === s.count && Date.now() - stableSince >= 1000) return s.last - since
     await sleep(200)
   }
   return null

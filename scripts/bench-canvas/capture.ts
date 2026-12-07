@@ -129,7 +129,8 @@ async function rewrite(text: string, base?: URL): Promise<string> {
   let out = text
   for (const [written, url] of found) {
     const file = await localize(url)
-    if (file) out = out.split(written).join(`{{assets}}/${file}`)
+    /* a stylesheet is saved as it is served, beside what it loads; only canvas.json has its placeholders filled in */
+    if (file) out = out.split(written).join(base ? file : `{{assets}}/${file}`)
   }
   return out
 }

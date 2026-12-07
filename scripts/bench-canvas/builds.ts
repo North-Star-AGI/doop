@@ -3,13 +3,26 @@
    bundle (`vite build`) and the server from the same checkout, started with NODE_ENV=production on a copy of the
    seeded database. */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { freePort } from '../../tests/harness.ts'
 
 export const ROOT = path.join(import.meta.dirname, '..', '..')
-export const WORK_DIR = path.join(tmpdir(), 'doop-bench-canvas')
+export const WORK_DIR = privateDir(path.join(tmpdir(), 'doop-bench-canvas'))
+
+/** `dir`, made for this account alone. The bench runs the server of a checkout it keeps there, so on a machine
+ *  with a shared temp directory a folder someone else made, or may write to, is refused, not trusted. */
+function privateDir(dir: string): string {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const made = lstatSync(dir)
+  /* Windows has no owner or mode to read, and its temp directory is the account's own */
+  const uid = process.getuid?.()
+  if (uid === undefined) return dir
+  if (!made.isDirectory() || made.uid !== uid || (made.mode & 0o022) !== 0)
+    throw new Error(`${dir} is not a folder only this account can write to: remove it, or set TMPDIR to one that is`)
+  return dir
+}
 
 export interface Build {
   /** what the table calls it: the ref's name, or "branch" for the working tree */
@@ -118,23 +131,26 @@ export async function serve(build: Build, seedData: string, name: string): Promi
   let log = ''
   proc.stderr?.on('data', (chunk: Buffer) => (log = (log + chunk.toString()).slice(-4000)))
   const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()))
+  async function stop(): Promise<void> {
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill()
+    await exited
+  }
   const deadline = Date.now() + 120_000
-  for (;;) {
-    if (proc.exitCode !== null) throw new Error(`${build.label}'s server exited at start:\n${log}`)
-    if (Date.now() > deadline) throw new Error(`${build.label}'s server did not answer within 2 minutes:\n${log}`)
-    const ok = await fetch(`${base}/healthz`).then(
-      (res) => res.ok,
-      () => false,
-    )
-    if (ok) break
-    await new Promise((resolve) => setTimeout(resolve, 250))
+  try {
+    for (;;) {
+      if (proc.exitCode !== null) throw new Error(`${build.label}'s server exited at start:\n${log}`)
+      if (Date.now() > deadline) throw new Error(`${build.label}'s server did not answer within 2 minutes:\n${log}`)
+      const ok = await fetch(`${base}/healthz`).then(
+        (res) => res.ok,
+        () => false,
+      )
+      if (ok) break
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+  } catch (err) {
+    /* the caller never got a server to stop: one still running would outlive the bench and hold its port */
+    await stop()
+    throw err
   }
-  return {
-    build,
-    base,
-    async stop() {
-      proc.kill()
-      await exited
-    },
-  }
+  return { build, base, stop }
 }
