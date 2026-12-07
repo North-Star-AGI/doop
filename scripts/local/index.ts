@@ -60,6 +60,9 @@ interface App {
   users: string[]
   /** where a sign-in link lands: the seeded canvas */
   open: string
+  /** false while a new database's accounts and seed are still being made: an `up` that finds it so (the one
+   *  before failed or was killed part of the way) starts over. Absent in a record from before this was kept. */
+  seeded?: boolean
 }
 
 /** What a seed module's default export gets. */
@@ -348,7 +351,9 @@ async function launch(checkout: string, name: string, values: UpValues): Promise
   }
 
   const dir = appDir(name)
-  if (values.fresh) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  /* a database whose setup never finished is no better than none: it would pass for a seeded one */
+  if (values.fresh || previous?.seeded === false)
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   const fresh = !existsSync(path.join(dir, 'data'))
   mkdirSync(dir, { recursive: true })
   /* the ports are this app's from here: another `up` reads them in app.json */
@@ -365,6 +370,7 @@ async function launch(checkout: string, name: string, values: UpValues): Promise
       /* a new database has none of the old accounts */
       users: fresh ? [] : (previous?.users ?? []),
       open: fresh ? '/' : (previous?.open ?? '/'),
+      seeded: !fresh,
     }
     writeApp(chosen)
     return chosen
@@ -428,6 +434,7 @@ async function launch(checkout: string, name: string, values: UpValues): Promise
     const emails = values.user?.length ? values.user : app.users.length ? app.users : [DEFAULT_USER]
     await addUsers(app, emails)
     if (fresh) app.open = (await seed(values.seed, await signedIn(app, emails[0]!))) ?? '/'
+    app.seeded = true
     writeApp(app)
     await report(app, emails[0]!, values)
   } catch (error) {
@@ -496,11 +503,17 @@ async function down(args: string[]): Promise<void> {
     allowPositionals: true,
     options: { all: { type: 'boolean', default: false }, delete: { type: 'boolean', default: false } },
   })
-  for (const app of values.all ? allApps() : [named(positionals[0])]) {
-    await stop(app.pids.filter((pid) => ours(pid, app)))
-    writeApp({ ...app, pids: [] })
-    if (values.delete) rmSync(appDir(app.name), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
-    console.log(`${app.name} stopped${values.delete ? ', its data deleted' : ''}`)
+  for (const { name } of values.all ? allApps() : [named(positionals[0])]) {
+    /* under the app's lock, as `up` is, and from its record as it is then: an `up` restarting it meanwhile has
+       finished, so what is stopped and deleted is what runs now, not what ran when this was asked */
+    await locked(name, async () => {
+      const app = readApp(name)
+      if (!app) return
+      await stop(app.pids.filter((pid) => ours(pid, app)))
+      writeApp({ ...app, pids: [] })
+      if (values.delete) rmSync(appDir(name), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+      console.log(`${name} stopped${values.delete ? ', its data deleted' : ''}`)
+    })
   }
 }
 

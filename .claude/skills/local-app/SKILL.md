@@ -8,7 +8,7 @@ description: Get the doop app running locally for the user to try a change in th
 `bun run local` starts a copy of the checkout you run it in, seeds it, signs the user in to their default browser
 (Chrome) and lands them on the seeded canvas. Each app has its own name, port and database, so apps never clash
 with each other or with the user's own `bun run dev` on 4300/4400. The full behaviour is in
-`.context/reference/operations.md`, under "Local apps".
+the comment at the top of `scripts/local/index.ts`.
 
 ## Hand over an app
 
