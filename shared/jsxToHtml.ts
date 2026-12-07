@@ -373,7 +373,19 @@ function readRoots(source: string): Node[] {
   const wrapped = /^\s*\(\s*(?=<)/.exec(source)
   const found = wrapped ?? returned ?? arrow
   if (!found) throw new JsxError('no JSX found', source, 0)
-  return [readElement(new Reader(source, found.index + found[0].length))]
+  const reader = new Reader(source, found.index + found[0].length)
+  const root = readElement(reader)
+  /* one design a file: markup returned further down would be another component, and which of the
+     two is the design cannot be told, so neither is taken */
+  const rest = source.slice(reader.at)
+  const second = /\breturn\s*\(?\s*<|=>\s*\(?\s*</.exec(rest)
+  if (second)
+    throw new JsxError('more than one component: keep the design alone in its file', source, reader.at + second.index)
+  if (wrapped && /[^\s);]/.test(rest)) {
+    const stray = /[^\s);]/.exec(rest)?.index ?? 0
+    throw new JsxError('only one expression can be converted', source, reader.at + stray)
+  }
+  return [root]
 }
 
 const VOID = new Set([

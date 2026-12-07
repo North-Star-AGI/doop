@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server as HttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -343,6 +343,53 @@ describe.skipIf(!findBrowserPath())('importing from Paper', () => {
     } finally {
       remote.close()
     }
+  })
+
+  it('takes an artboard at the size its markup has now, not the one remembered', async () => {
+    const fresh = mkdtempSync(join(tmpdir(), 'doop-paper-resized-'))
+    try {
+      writeFileSync(
+        join(fresh, 'paper-cache.json'),
+        JSON.stringify({ FILE1: { name: 'Fixture', artboards: [{ id: '2-0', name: 'hero', width: 10, height: 10 }] } }),
+      )
+      const out = await doop(['import', 'paper', 'hero', '-o', 'resized'], {
+        PAPER_FILE: 'fixture',
+        DOOP_CONFIG_DIR: fresh,
+      })
+      expect(out).toMatch(/converted\s+hero\s+1440×900/)
+    } finally {
+      rmSync(fresh, { recursive: true, force: true })
+    }
+  })
+
+  it('writes designs of one name to files of their own', async () => {
+    for (const dir of ['a', 'b']) {
+      mkdirSync(join(work, dir), { recursive: true })
+      cpSync(join(FIXTURES, 'hero.jsx'), join(work, dir, 'hero.jsx'))
+    }
+    await doop(['import', 'jsx', 'a/hero.jsx', 'b/hero.jsx', '-o', 'twice'])
+    expect(readdirSync(join(work, 'twice')).sort()).toEqual(['hero-2.html', 'hero.html'])
+  })
+
+  it('reads a picture beside its file, copies a signed background, and leaves the words alone', async () => {
+    mkdirSync(join(work, 'designs'), { recursive: true })
+    writeFileSync(join(work, 'designs/photo.png'), gradientPng(8))
+    writeFileSync(
+      join(work, 'designs/shot.jsx'),
+      `<div style={{ width: 200, height: 100, backgroundImage: 'url(${picture}?w=64&sig=abc)' }}>
+        <img src="./photo.png" alt="./photo.png" width="8" height="8" />
+        <p>./photo.png</p>
+      </div>`,
+    )
+    const { data } = JSON.parse(await doop(['import', 'jsx', 'designs/shot.jsx', '--json'])) as {
+      data: { imported: { frame: string; assets: number }[] }
+    }
+    expect(data.imported[0]?.assets).toBe(2)
+    const html = await doop(['call', 'get_frame', `frame_id=${data.imported[0]?.frame}`])
+    expect(html).not.toContain(picture)
+    expect(html).not.toMatch(/src=\\?"\.\/photo\.png/)
+    expect(html).toMatch(/alt=\\?"\.\/photo\.png/)
+    expect(html).toContain('<p>./photo.png</p>')
   })
 
   it('converts JSX files to HTML files without touching the canvas', async () => {

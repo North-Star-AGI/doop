@@ -280,7 +280,10 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
     said, and the exit code is 1. `jsxToHtml` writes the HTML React DOM would render for the JSX
     without running it (literal attributes and `style` objects only; a variable, call, component or spread is a
     `JsxError` naming the line); pictures (`src`, `url(…)`, http or `data:`) are fetched by the CLI and put in the
-    asset store through the upload ticket; each design is one `POST /api/v1/canvases/:id/frames` at its own size;
+    asset store through the upload ticket (a relative one is read beside its JSX file; only the place a picture is
+    loaded is rewritten, never the same words in text; a file holding a second component is refused, since which
+    is the design cannot be told; a markup's own size outranks a remembered one; under `-o` designs of one name get
+    `name-2.html`; a token the canvas refuses is said and not counted); each design is one `POST /api/v1/canvases/:id/frames` at its own size;
     `-o <dir>` writes the HTML (tokens as a `:root` block) and creates nothing. Run against the real remote
     server on 2026-12-07 (sign-in, one artboard to `-o`); the `get_children` path has not been. Against Paper's
     own PNG export a converted artboard on doop.design has the same layout, card colours one step in 255 apart

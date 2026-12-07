@@ -59,6 +59,10 @@ describe('static JSX to HTML', () => {
     expect(parsed(jsxToHtml(source))).toBe(parsed(reactMarkup(source)))
   })
 
+  it('reads the lone parenthesised expression Paper answers', () => {
+    expect(jsxToHtml('(\n  <p style={{ color: "red" }}>Hi</p>\n)\n')).toBe('<p style="color:red">Hi</p>')
+  })
+
   it('reads the markup out of a component', () => {
     expect(jsxToHtml('const A = () => <p>hi</p>')).toBe('<p>hi</p>')
     expect(jsxToHtml('export default function A() {\n  return (\n    <p>hi</p>\n  );\n}')).toBe('<p>hi</p>')
@@ -72,6 +76,12 @@ describe('static JSX to HTML', () => {
     ['a spread', '<p {...props} />', /spread/],
     ['an open tag', '<div><p>x</div>', /closes <p>/],
     ['no JSX', 'const a = 1', /no JSX/],
+    [
+      'a file of two components',
+      'function Helper() { return <span>helper</span> }\nexport default () => <main>design</main>',
+      /more than one component/,
+    ],
+    ['an expression that goes on', '( <p>one</p> ) + more', /only one expression/],
   ])('refuses %s and says where', (_name, source, message) => {
     expect(() => jsxToHtml(source)).toThrow(JsxError)
     expect(() => jsxToHtml(source)).toThrow(message)

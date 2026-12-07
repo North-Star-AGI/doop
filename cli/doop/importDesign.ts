@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { JsxError, jsxDocument, jsxToHtml } from '../../shared/jsxToHtml.ts'
 import { createFrame } from './api.ts'
 import { uploadBytes } from './assets.ts'
@@ -39,8 +39,13 @@ const PAPER_DEFAULT = 'paper mcp'
 interface Design {
   name: string
   jsx: string
+  /** the size asked for, or the one last heard of: the markup's own, read fresh, comes first
+   *  unless `sized` says a person gave it */
   width?: number
   height?: number
+  sized?: boolean
+  /** the directory a file's relative pictures are read from */
+  base?: string
 }
 
 type Token = PaperToken
@@ -69,11 +74,14 @@ function rootSize(markup: string): { width?: number; height?: number } {
   return { width: of('width'), height: of('height') }
 }
 
+/** A picture an image element loads, and one a style names: the reference is the last group. */
+const SRC = /(<(?:img|source|video)\b[^>]*?\ssrc=")([^"]+)(?=")/g
+const CSS_URL = /(url\((?:&quot;|')?)([^)']+?)(?=(?:&quot;|')?\))/g
+
 /** Every picture a document loads: `src` of an image, and `url(…)` in a style. */
 function pictureRefs(html: string): string[] {
   const refs = new Set<string>()
-  for (const found of html.matchAll(/<(?:img|source|video)\b[^>]*?\ssrc="([^"]+)"/g)) refs.add(found[1] ?? '')
-  for (const found of html.matchAll(/url\((?:&quot;|')?([^)'&]+)(?:&quot;|')?\)/g)) refs.add(found[1] ?? '')
+  for (const found of [...html.matchAll(SRC), ...html.matchAll(CSS_URL)]) refs.add(found[2] ?? '')
   refs.delete('')
   return [...refs].filter((ref) => !ref.startsWith('#'))
 }
@@ -99,12 +107,13 @@ async function hostPictures(
   base: string | undefined,
   hosted: Map<string, string>,
 ): Promise<{ html: string; count: number }> {
-  let count = 0
-  let out = html
+  const urls = new Map<string, string>()
   for (const ref of pictureRefs(html)) {
     /* entities were written by the converter: the reference itself has none */
-    const plain = ref.replace(/&amp;/g, '&')
-    let url = hosted.get(plain)
+    const plain = ref.replace(/&quot;/g, '"').replace(/&amp;/g, '&')
+    /* a relative picture is its file's own: the same name beside another file is another picture */
+    const key = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(plain) ? plain : `${base ?? ''}\n${plain}`
+    let url = hosted.get(key)
     if (!url) {
       let bytes: Uint8Array<ArrayBuffer> | undefined
       try {
@@ -118,12 +127,13 @@ async function hostPictures(
         continue
       }
       url = (await uploadBytes(context, context.canvasId(), bytes, plain.slice(0, 60))).url
-      hosted.set(plain, url)
+      hosted.set(key, url)
     }
-    out = out.split(ref).join(url)
-    count += 1
+    urls.set(ref, url)
   }
-  return { html: out, count }
+  /* only where a picture is loaded: the same words in a caption or an alt text stay */
+  const swap = (whole: string, lead: string, ref: string) => (urls.has(ref) ? `${lead}${urls.get(ref)}` : whole)
+  return { html: html.replace(SRC, swap).replace(CSS_URL, swap), count: urls.size }
 }
 
 /** Finds the list of artboards in what `get_basic_info` answered, wherever it keeps it. */
@@ -391,15 +401,20 @@ async function landTokens(context: Context, tokens: Token[], current: Map<string
     if (held && String(held.value) !== String(token.value))
       context.warnings.push(`${token.name} is ${held.value} on the canvas and ${token.value} in Paper: kept`)
   }
-  const created = tokens.filter((token) => !current.has(token.name))
-  if (created.length) {
-    const written = await callJson<unknown>(context.connection, 'create_tokens', {
-      canvas_id: context.canvasId(),
-      tokens: created,
-    })
-    context.feedback.push(...written.result.feedback)
-  }
-  return created.length
+  const wanted = tokens.filter((token) => !current.has(token.name))
+  if (!wanted.length) return 0
+  const written = await callJson<{ results?: { name: string; result: string; message?: string }[] }>(
+    context.connection,
+    'create_tokens',
+    { canvas_id: context.canvasId(), tokens: wanted },
+  )
+  context.feedback.push(...written.result.feedback)
+  /* the call succeeds as a whole while refusing single tokens: each says how it went */
+  const results = written.value.results ?? []
+  for (const entry of results)
+    if (entry.result !== 'created')
+      context.warnings.push(`${entry.name} was not created: ${entry.message ?? entry.result}`)
+  return results.filter((entry) => entry.result === 'created').length
 }
 
 function fileDesigns(context: Context, files: string[]): Design[] {
@@ -413,6 +428,8 @@ function fileDesigns(context: Context, files: string[]): Design[] {
       jsx: readFileSync(path, 'utf8'),
       width: numberFlag(context.flags.width, 'width'),
       height: numberFlag(context.flags.height, 'height'),
+      sized: true,
+      base: dirname(path),
     }
   })
 }
@@ -422,14 +439,10 @@ function tokenSheet(tokens: Token[]): string {
   return tokens.length ? `<style>:root{${tokens.map((token) => `${token.name}:${token.value}`).join(';')}}</style>` : ''
 }
 
-async function land(
-  context: Context,
-  designs: Design[],
-  base: string | undefined,
-  tokens: Token[] = [],
-): Promise<Imported[]> {
+async function land(context: Context, designs: Design[], tokens: Token[] = []): Promise<Imported[]> {
   const out = context.flags.out ? resolve(context.cwd, context.flags.out) : undefined
   const hosted = new Map<string, string>()
+  const written = new Map<string, number>()
   const imported: Imported[] = []
   for (const design of designs) {
     let markup: string
@@ -440,25 +453,30 @@ async function land(
       throw error
     }
     const drawn = rootSize(markup)
-    const width = design.width ?? drawn.width
-    const height = design.height ?? drawn.height
+    /* a size remembered from an earlier listing may be the artboard's old one */
+    const width = design.sized ? (design.width ?? drawn.width) : (drawn.width ?? design.width)
+    const height = design.sized ? (design.height ?? drawn.height) : (drawn.height ?? design.height)
     if (!width || !height) throw usage(`${design.name} does not say how large it is`, 'pass --width and --height')
     if (out) {
       mkdirSync(out, { recursive: true })
-      const file = join(out, `${slugOf(design.name)}.html`)
+      /* artboards share names: each gets a file of its own */
+      const slug = slugOf(design.name)
+      const taken = (written.get(slug) ?? 0) + 1
+      written.set(slug, taken)
+      const file = join(out, `${taken > 1 ? `${slug}-${taken}` : slug}.html`)
       writeFileSync(file, jsxDocument(markup).replace('</head>', `${tokenSheet(tokens)}</head>`))
       imported.push({ name: design.name, width, height, file, assets: 0 })
       continue
     }
-    const pictures = await hostPictures(context, jsxDocument(markup), base, hosted)
-    const written = await createFrame(context.connection, context.canvasId(), pictures.html, {
+    const pictures = await hostPictures(context, jsxDocument(markup), design.base, hosted)
+    const made = await createFrame(context.connection, context.canvasId(), pictures.html, {
       name: design.name,
       width,
       height,
       page: context.flags.page,
     })
-    context.warnings.push(...written.warnings.map((warning) => `${design.name}: ${warning}`))
-    imported.push({ name: design.name, width, height, frame: written.frame.id, assets: pictures.count })
+    context.warnings.push(...made.warnings.map((warning) => `${design.name}: ${warning}`))
+    imported.push({ name: design.name, width, height, frame: made.frame.id, assets: pictures.count })
   }
   return imported
 }
@@ -468,7 +486,7 @@ export async function importDesign(context: Context): Promise<Outcome> {
   let imported: Imported[]
   let tokens = 0
   let short = false
-  if (source === 'jsx') imported = await land(context, fileDesigns(context, rest), context.cwd)
+  if (source === 'jsx') imported = await land(context, fileDesigns(context, rest))
   else if (source === 'paper-login') {
     const server = await paperLogin(context.env, (line) => process.stderr.write(`${line}\n`))
     return { text: `signed in to Paper at ${server}`, data: { server } }
@@ -502,7 +520,7 @@ export async function importDesign(context: Context): Promise<Outcome> {
         const current = context.flags.out ? new Map<string, Token>() : await canvasTokens(context)
         const paper = await paperTokens(context, peer, cache, read, new Set(current.keys()))
         if (!context.flags.out) tokens = await landTokens(context, paper, current)
-        imported = await land(context, read.designs, undefined, paper)
+        imported = await land(context, read.designs, paper)
       } finally {
         writePaperCache(context.env, cache)
       }
