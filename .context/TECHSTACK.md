@@ -703,7 +703,9 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
   property frames use as `var(--name)`, with a value per theme (`canvas.tokenThemes`; a frame
   switches with `data-doop-theme="dark"` on its `<html>`). `withTokenBlock` makes the
   `<style data-doop-tokens>` block of the values a document names; it is composed in where a frame
-  is rendered, not stored in it (Lean frame storage, below), so a value change writes no frame. A
+  is rendered, not stored in it (Lean frame storage, below), so a value change writes no frame, and reads
+  none either unless the values it sets, aliases followed, name a family the canvas can load, the one way such
+  a write still changes a frame (`restylesNoFrame` in `server/tokenRenames.ts`; `tokenRestyleCause.test.ts`). A
   rename (`var(--old)` in frames' source) or a theme rename still rewrites the frames naming it, as
   an annotation (sign-off stands, no version). It reaches the canvas's own component definitions
   first (`renameInComponents` in `server/tokenRenames.ts`): every active one whose
@@ -1710,8 +1712,12 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   (migration `0052_components`), one small row per definition; its earlier revisions are rows of
   `component_revisions` (migration `0062_component_revisions`, backfilled from the retired inline
   `components.history` column, which a later migration drops): inserted once, never updated, the
-  newest 20 kept, written by `persist.saveComponent` inside the component's write queue and loaded
-  at boot into `ComponentDef.history` for the stale-save merge. Browsers get a `WireComponentDef`
+  newest 20 kept, written by `persist.saveComponent` inside the component's write queue. Boot reads
+  none: `store.loadRevisions` reads a canvas's into `ComponentDef.history` the first time something needs
+  them (every write, through `revisionsGate` in `runCanvasWrite`, for the stale-save merge; a stored frame
+  behind its component, `readsKeptRevisions`; the history routes and tools; a copy of the canvas), and
+  `evictIdle` drops them once the canvas is left alone. Until then a save files only the revisions the
+  definition carries (`historyWhole`). Browsers get a `WireComponentDef`
   (no `history`) in `init`, `component` messages and REST;
   `GET /api/canvases/:id/components/:componentId/revisions` lists them. Tests:
   `componentRevisions.test.ts`, `componentRevisionsHttp.test.ts`. Tests: `components.test.ts`, `componentsEdgeCases.test.ts`,
@@ -2058,6 +2064,18 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   copies callers await) and exits once that has landed or after `SHUTDOWN_LIMIT_MS` (15 s), logging one
   `[shutdown]` line either way (when the limit ran out, with the requests still open, named by method and the
   route they matched, never the path sent, which can carry a token); docker-compose gives it a 20 s stop grace. Tests: `persistShutdown.test.ts`.
+- Background row writes (`queueRowWrite` in `server/db/persist.ts`): a row written after its operation commits
+  (canvases, members, tokens, tasks, comments, activity, guidelines…) runs after the earlier writes queued for
+  the same row and is tried again after a failure (`WRITE_RETRIES_MS`), each failure logged; one that fails its
+  last try is only in memory. `GET /healthz/store` counts both by table as `writeFailures`. A deleted canvas's
+  rows go after the writes still queued for it. A canvas's owner, share link and workspace are written only by
+  the change that sets one (`persist.saveCanvasAccess`, the columns that operation changed and no other), never
+  by a content save, so a value changed in the database is not put back by the next edit. Tests:
+  `persistShutdown.test.ts`, `accessFromDatabase.server.test.ts`, `storeJournal.test.ts`.
+- Activity (`persist.readActivity`, `readRecentActivity`): the lines are not held in memory. The Activity tab reads
+  a canvas's newest `ACTIVITY_SHOWN` from the table when it is shown (`GET /api/canvases/:id/activity`, view role;
+  index `activity_canvas_at_idx`, migration 0069) and the room sends the lines that follow; the home feed reads the
+  newest lines of the person's canvases in one query. Tests: `activityOnDemand.server.test.ts`.
 - Memory log (`server/memoryLog.ts`): every five minutes one line with the heap, RSS and what the store has loaded.
 - `bun run bench` (`scripts/bench/`): seeds a database, boots the server on it and times a set of scenarios
   (opening pages, writes, reads) with its CPU and memory, as a baseline to compare a change against.
