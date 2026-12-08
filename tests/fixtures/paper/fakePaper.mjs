@@ -25,6 +25,9 @@ const artboards = readdirSync(here)
     }
   })
 
+/* PAPER_TWIN: a second artboard named as the first, as real files have */
+if (process.env.PAPER_TWIN && artboards[0]) artboards.push({ ...artboards[0], id: '9-0', worldY: 1000 })
+
 const FILE = { id: 'FILE1', name: 'Fixture' }
 const TOKENS = [
   { name: '--color-accent', type: 'color', value: '#7C8CFF', description: 'The one accent' },

@@ -26,14 +26,20 @@ import { slugOf } from './project.ts'
  */
 
 const USAGE = [
-  'doop import paper [artboard name or id…] --file <name, id or link> [--refresh] [--page <page>] [-o <dir>]',
-  "doop import paper --list --file <name, id or link>   the file's artboards with their ids, and imports nothing",
-  "doop import paper-login | paper-logout   sign in to Paper's remote server (no desktop app needed)",
+  'doop import paper <artboard id or name>… --file <name, id or link> [--page <page>] [-o <dir>]',
+  'doop import paper --all --file <…>     every artboard of the file (one Paper call each)',
+  "doop import paper list --file <…>      the file's artboards with their ids; imports nothing",
+  "doop import paper login | logout       sign in to Paper's remote server (no desktop app needed)",
   'doop import jsx <file.jsx>… [--name "Hero"] [--width 1440] [--height 900] [--page <page>] [-o <dir>]',
-  '  -o <dir> writes the converted HTML there and creates no frame',
-  '  PAPER_MCP names Paper\'s MCP server: a command (default "paper mcp") or its http URL',
-  '  --file names the Paper file, needed when none is open (also PAPER_FILE); --refresh lists its artboards afresh',
-  '  PAPER_TOKEN is the Bearer token an http server asks for',
+  '',
+  'Options',
+  '  --file <name, id or link>  the Paper file, needed when none is open (also PAPER_FILE)',
+  '  --refresh                  ask Paper for the artboard list again instead of the remembered one',
+  '  -o <dir>                   only convert: write the HTML there and create no frame',
+  '',
+  'Environment',
+  '  PAPER_MCP    Paper\'s MCP server, as a command or an http URL (default: the server signed in to, else "paper mcp")',
+  '  PAPER_TOKEN  a Bearer token for an http server, in place of signing in',
 ]
 
 const PAPER_DEFAULT = 'paper mcp'
@@ -46,6 +52,8 @@ interface Design {
   width?: number
   height?: number
   sized?: boolean
+  /** the file it was read from, as the person named it */
+  from?: string
   /** the directory a file's relative pictures are read from */
   base?: string
 }
@@ -278,8 +286,18 @@ async function unlistedArtboards(
   }
 }
 
+/** The artboard `ref` names: by id, else by name. A name several artboards carry picks none of
+ *  them, since which one was meant cannot be told. */
 function artboardNamed(artboards: PaperArtboard[], ref: string): PaperArtboard | undefined {
-  return artboards.find((artboard) => artboard.id === ref || artboard.name.toLowerCase() === ref.toLowerCase())
+  const byId = artboards.find((artboard) => artboard.id === ref)
+  if (byId) return byId
+  const named = artboards.filter((artboard) => artboard.name.toLowerCase() === ref.toLowerCase())
+  if (named.length > 1)
+    throw usage(
+      `${named.length} artboards are named "${ref}": name the one you mean by its id`,
+      `${artboardTable(named.slice(0, 12)).join('\n')}${named.length > 12 ? '\n…' : ''}\n\`doop import paper list\` shows them all`,
+    )
+  return named[0]
 }
 
 /** The file's artboards as Paper lists them now, remembered for the next import. */
@@ -304,7 +322,7 @@ async function listArtboards(
   return { fileId, artboards }
 }
 
-/** `--list`: the file's artboards, from memory when it has them, so that one of several of a
+/** `doop import paper list`: the file's artboards, from memory when it has them, so that one of several of a
  *  name can be imported by its id. */
 async function paperArtboards(context: Context, peer: Peer, cache: PaperCache): Promise<PaperArtboard[]> {
   const ref = (context.flags.file ?? context.env.PAPER_FILE)?.trim()
@@ -314,16 +332,22 @@ async function paperArtboards(context: Context, peer: Peer, cache: PaperCache): 
   return remembered ?? (await listArtboards(context, peer, cache, fileId)).artboards
 }
 
-function artboardTable(artboards: PaperArtboard[]): string {
+function artboardTable(artboards: PaperArtboard[]): string[] {
   const wide = Math.max(2, ...artboards.map((artboard) => artboard.id.length))
   const named = Math.max(4, ...artboards.map((artboard) => artboard.name.length))
-  return artboards
-    .map((artboard) => {
-      const size = artboard.width && artboard.height ? `${artboard.width}×${artboard.height}` : ''
-      const place = artboard.x === undefined || artboard.y === undefined ? '' : `at ${artboard.x}, ${artboard.y}`
-      return `${artboard.id.padEnd(wide)}  ${artboard.name.padEnd(named)}  ${size.padEnd(11)}  ${place}`.trimEnd()
-    })
-    .join('\n')
+  const row = (id: string, name: string, size: string, place: string) =>
+    `${id.padEnd(wide)}  ${name.padEnd(named)}  ${size.padEnd(11)}  ${place}`.trimEnd()
+  return [
+    row('ID', 'NAME', 'SIZE', 'POSITION'),
+    ...artboards.map((artboard) =>
+      row(
+        artboard.id,
+        artboard.name,
+        artboard.width && artboard.height ? `${artboard.width}×${artboard.height}` : '',
+        artboard.x === undefined || artboard.y === undefined ? '' : `${artboard.x}, ${artboard.y}`,
+      ),
+    ),
+  ]
 }
 
 interface PaperRead {
@@ -353,7 +377,7 @@ async function paperDesigns(context: Context, peer: Peer, cache: PaperCache, wan
             throw new CliError(
               `no artboard "${name}" in the Paper file`,
               EXIT.notFound,
-              `it has: ${[...new Set(listed.artboards.map((artboard) => artboard.name))].join(', ')}`,
+              `it has: ${[...new Set(listed.artboards.map((artboard) => artboard.name))].slice(0, 20).join(', ')}\n\`doop import paper list\` shows them with their ids`,
             )
           return found
         })
@@ -462,6 +486,7 @@ function fileDesigns(context: Context, files: string[]): Design[] {
       width: numberFlag(context.flags.width, 'width'),
       height: numberFlag(context.flags.height, 'height'),
       sized: true,
+      from: file,
       base: dirname(path),
     }
   })
@@ -482,7 +507,7 @@ async function land(context: Context, designs: Design[], tokens: Token[] = []): 
     try {
       markup = jsxToHtml(design.jsx)
     } catch (error) {
-      if (error instanceof JsxError) throw new CliError(`${design.name}: ${error.message}`)
+      if (error instanceof JsxError) throw new CliError(`${design.from ?? design.name}: ${error.message}`)
       throw error
     }
     const drawn = rootSize(markup)
@@ -520,13 +545,22 @@ export async function importDesign(context: Context): Promise<Outcome> {
   let tokens = 0
   let short = false
   if (source === 'jsx') imported = await land(context, fileDesigns(context, rest))
-  else if (source === 'paper-login') {
+  else if (source === 'paper' && rest[0] === 'login' && rest.length === 1) {
     const server = await paperLogin(context.env, (line) => process.stderr.write(`${line}\n`))
     return { text: `signed in to Paper at ${server}`, data: { server } }
-  } else if (source === 'paper-logout') {
+  } else if (source === 'paper' && rest[0] === 'logout' && rest.length === 1) {
     const had = paperLogout(context.env)
     return { text: had ? 'signed out of Paper' : 'not signed in to Paper', data: { signedOut: had } }
   } else if (source === 'paper') {
+    /* `list`, `login` and `logout` alone are commands: an artboard of such a name goes by its id */
+    const listing = rest[0] === 'list' && rest.length === 1
+    /* every artboard is one call each of the few Paper allows a week: never by leaving names out */
+    if (!listing && !rest.length && !context.flags.all)
+      throw usage(
+        'name the artboards to import, or pass --all for every one in the file',
+        '`doop import paper list` shows them with their ids',
+      )
+    if (context.flags.all && rest.length) throw usage('--all takes no artboard names')
     /* Paper's desktop app unless this machine signed in to its remote server */
     const target = context.env.PAPER_MCP || paperSignedInTo(context.env) || PAPER_DEFAULT
     const refused = (error: unknown) => error instanceof CliError && error.exitCode === EXIT.auth
@@ -541,17 +575,25 @@ export async function importDesign(context: Context): Promise<Outcome> {
       })
       .catch((error: unknown) => {
         if (refused(error) && error instanceof CliError && target.startsWith('http'))
-          throw new CliError(error.message, EXIT.auth, 'run `doop import paper-login` to sign in to Paper')
+          throw new CliError(error.message, EXIT.auth, 'run `doop import paper login` to sign in to Paper')
+        /* nothing was set up: the fallback is the desktop app's command, which may not be there,
+           or may be another program of that name */
+        if (target === PAPER_DEFAULT)
+          throw new CliError(
+            'not connected to Paper',
+            EXIT.auth,
+            'run `doop import paper login` to sign in, or open the Paper desktop app (its `paper mcp` did not answer)',
+          )
         throw error
       })
     try {
       const cache = readPaperCache(context.env)
       try {
-        if (context.flags.list) {
+        if (listing) {
           const artboards = await paperArtboards(context, peer, cache)
-          return { text: artboardTable(artboards), data: { artboards } }
+          return { text: artboardTable(artboards).join('\n'), data: { artboards } }
         }
-        const read = await paperDesigns(context, peer, cache, rest)
+        const read = await paperDesigns(context, peer, cache, context.flags.all ? [] : rest)
         short = read.designs.length < read.asked
         /* tokens first: the frames name them. Those the canvas has are not asked of Paper again */
         const current = context.flags.out ? new Map<string, Token>() : await canvasTokens(context)

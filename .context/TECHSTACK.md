@@ -257,15 +257,15 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
     `--skill`, `.claude/skills/doop/SKILL.md`.
   - `doop import` (`cli/doop/importDesign.ts`, `shared/jsxToHtml.ts`, `cli/doop/mcpPeer.ts`; a proof of concept):
     designs made elsewhere land as frames, converted by rule, with no model. `import jsx <file>…` takes static JSX;
-    `import paper [artboard…]` reads a Paper file through Paper's own MCP server as a plain JSON-RPC client:
+    `import paper <artboard id or name>…` (or `--all`; with neither it refuses, since every artboard is a rationed call, and a name several artboards carry is refused in favour of an id) reads a Paper file through Paper's own MCP server as a plain JSON-RPC client:
     `get_basic_info`, `get_jsx` (inline styles, no node ids) per artboard, then `get_tokens`. Which Paper:
     `PAPER_MCP` (a command or an http URL), else the remote server this machine signed in to, else `paper mcp`,
-    the desktop app's bridge. `doop import paper-login` (`cli/doop/paperAuth.ts`) signs in to the remote
+    the desktop app's bridge. `doop import paper login` (`cli/doop/paperAuth.ts`) signs in to the remote
     `https://mcp.paper.design`: the CLI registers itself with Paper's login server (RFC 7591), prints the device
     grant's code and link (RFC 8628) and polls. Paper's device grant ignores `resource` and answers a token for
     its own login client, which the MCP server refuses, so the CLI at once trades the refresh token for one made
     out to the server; tokens last five minutes and are renewed before use, kept in `paper.json` (0600) beside the
-    Doop credentials, and go to Paper alone. `paper-logout` forgets them; `PAPER_TOKEN` is a token brought along.
+    Doop credentials, and go to Paper alone. `paper logout` forgets them; `PAPER_TOKEN` is a token brought along.
     `--file` (or `PAPER_FILE`) names the file (name, id or link), needed where none is open, as on the remote server. Paper's designs
     name its tokens as `var(--…)` and its eleven token types are Doop's, so the tokens the imported artboards
     name are created on the canvas first (`create_tokens`; one the canvas already has is kept, and said when its
@@ -275,7 +275,7 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
     `paper-cache.json` beside the credentials): a file named by id or link needs no lookup, a file's name,
     artboards and tokens are remembered, tokens the canvas already has are not asked for, and an artboard imported
     by name from a file read before is the one `get_jsx` call. The artboard list is asked for again when a name
-    is not in it, when everything is imported and under `--refresh`; `--list` prints the file's artboards (id, name, size, place on Paper's canvas) and imports nothing, since artboards share names and an id picks one; tokens when the hash Paper sends with
+    is not in it, when everything is imported and under `--refresh`; `import paper list` prints the file's artboards (id, name, size, place on Paper's canvas) and imports nothing, since artboards share names and an id picks one; tokens when the hash Paper sends with
     every answer has moved. When Paper stops answering part way, what was read is still imported, the rest is
     said, and the exit code is 1. `jsxToHtml` writes the HTML React DOM would render for the JSX
     without running it (literal attributes and `style` objects only; a variable, call, component or spread is a

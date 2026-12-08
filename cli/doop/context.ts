@@ -38,7 +38,6 @@ export const OPTIONS = {
   device: { type: 'boolean' },
   file: { type: 'string' },
   refresh: { type: 'boolean' },
-  list: { type: 'boolean' },
 } as const
 
 export interface Flags {
@@ -76,7 +75,6 @@ export interface Flags {
   device?: boolean
   file?: string
   refresh?: boolean
-  list?: boolean
 }
 
 /** What a command hands back: `text` for a reader, `data` for `--json`. */
