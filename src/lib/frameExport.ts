@@ -438,3 +438,25 @@ async function copyPng(frame: Frame, wanted: number, element?: ElementTarget): P
   inFlight -= 1
   report(outcome)
 }
+
+const UNSAFE_FILE_CHARS = /[\\/:*?"<>|]+/g
+
+/** The checked frames as HTML: one frame downloads as its own .html, several as one
+ *  .zip of them, named after the canvas. Each file is the page downloadFrameHtml saves. */
+export async function downloadFramesHtml(frames: Frame[]): Promise<void> {
+  const [first] = frames
+  if (!first) return
+  if (frames.length === 1) return downloadFrameHtml(first)
+  const { default: JSZip } = await import('jszip')
+  const zip = new JSZip()
+  const used = new Set<string>()
+  for (const frame of frames) {
+    const base = (frame.name || 'frame').replace(UNSAFE_FILE_CHARS, '-').trim() || 'frame'
+    let name = base
+    for (let n = 2; used.has(name); n++) name = `${base} (${n})`
+    used.add(name)
+    zip.file(`${name}.html`, composeFrame(frame.html))
+  }
+  const canvasName = (useStore.getState().canvas?.name || 'frames').replace(UNSAFE_FILE_CHARS, '-')
+  saveBlob(await zip.generateAsync({ type: 'blob' }), `${canvasName}.zip`)
+}

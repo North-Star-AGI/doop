@@ -255,8 +255,8 @@ export const panels: Catalog['panels'] = {
 
   exportNothing: 'Nada para exportar ainda',
   exportNothingLede: 'Adicione um frame a esta página primeiro.',
-  exportPdfTitle: 'Exportar como PDF',
-  exportPdfLede: 'Uma página vetorial por frame, no tamanho dele, na ordem abaixo.',
+  exportPdfTitle: 'Exportar',
+  exportPdfLede: 'PDF: uma página vetorial por frame. HTML: um arquivo editável por frame. Na ordem abaixo.',
   exportSelectAll: 'Selecionar tudo',
   exportClear: 'Limpar',
   exportFramesAria: 'Frames para exportar',
@@ -266,6 +266,7 @@ export const panels: Catalog['panels'] = {
   exportPdfHint: 'O texto continua selecionável. Um documento longo pode levar alguns segundos por página.',
   exportDownloadPdf: 'Baixar PDF',
   exportDownloadPdfPages: { one: 'Baixar PDF ({count} página)', other: 'Baixar PDF ({count} páginas)' },
+  exportDownloadHtmlFiles: { one: 'Baixar HTML ({count} arquivo)', other: 'Baixar HTML ({count} arquivos, .zip)' },
   exportFailed: 'Não foi possível exportar o {label}',
   exportTimedOut: 'A exportação do {label} demorou demais — tente de novo',
   exportSaveFailed: 'Não foi possível salvar “{name}”',
