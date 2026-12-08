@@ -260,8 +260,8 @@ export const panels = {
 
   exportNothing: 'Nothing to export yet',
   exportNothingLede: 'Add a frame to this page first.',
-  exportPdfTitle: 'Export as PDF',
-  exportPdfLede: 'One vector page per frame, at its own size, in the order below.',
+  exportPdfTitle: 'Export',
+  exportPdfLede: 'PDF: one vector page per frame. HTML: one editable file per frame. In the order below.',
   exportSelectAll: 'Select all',
   exportClear: 'Clear',
   exportFramesAria: 'Frames to export',
@@ -271,6 +271,7 @@ export const panels = {
   exportPdfHint: 'Text stays selectable. A long document can take a few seconds per page.',
   exportDownloadPdf: 'Download PDF',
   exportDownloadPdfPages: { one: 'Download PDF ({count} page)', other: 'Download PDF ({count} pages)' },
+  exportDownloadHtmlFiles: { one: 'Download HTML ({count} file)', other: 'Download HTML ({count} files, .zip)' },
   exportFailed: 'Couldn’t export the {label}',
   exportTimedOut: 'The {label} export timed out — try again',
   exportSaveFailed: 'Couldn’t save “{name}”',
