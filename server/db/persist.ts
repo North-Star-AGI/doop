@@ -20,7 +20,7 @@ import {
   sql,
 } from 'drizzle-orm'
 import type { PgTable } from 'drizzle-orm/pg-core'
-import { db } from './index.ts'
+import { db, type Db } from './index.ts'
 import * as t from './schema.ts'
 import { extractAssetIds } from '../assets.ts'
 import { AGENT_ROLES, roleByAgentName } from '../../shared/agents.ts'
@@ -236,14 +236,7 @@ export async function writeCanvasAccess(
       : []
     /* a folder it is filed in is held too: one deleted meanwhile takes no canvas
        (server/folders.ts `deleteFolder` takes the same row) */
-    if (change.folderId) {
-      const [folder] = await tx
-        .select({ id: t.folders.id })
-        .from(t.folders)
-        .where(eq(t.folders.id, change.folderId))
-        .for('share')
-      if (!folder) throw new Error(`folder ${change.folderId} is gone`)
-    }
+    if (change.folderId) await holdFolder(tx, change.folderId)
     const [row] = await tx
       .select({ workspaceId: t.canvases.workspaceId, linkAccess: t.canvases.linkAccess })
       .from(t.canvases)
@@ -283,7 +276,25 @@ export async function claimCanvasRow(canvasId: string, ownerId: string): Promise
  *  every canvas a request can see has a row to decide its access from. */
 export function insertCanvas(c: Canvas): Promise<unknown> {
   const row = insertColumns(c)
-  return awaited(inRowOrder(t.canvases, c.id, c.id, () => db.insert(t.canvases).values(row)))
+  return awaited(inRowOrder(t.canvases, c.id, c.id, () => insertCanvasRow(row)))
+}
+
+/* a canvas made in a folder holds the folder's row as a move into it does (`writeCanvasAccess`),
+   so one deleted since the request checked it takes no canvas */
+function insertCanvasRow(row: ReturnType<typeof insertColumns>): Promise<unknown> {
+  const { folderId } = row
+  if (!folderId) return db.insert(t.canvases).values(row)
+  return db.transaction(async (tx) => {
+    await holdFolder(tx, folderId)
+    await tx.insert(t.canvases).values(row)
+  })
+}
+
+/** Hold a folder's row for the transaction, so it is not deleted under a canvas being filed in it
+ *  (server/folders.ts `deleteFolder` takes the same row); one already gone fails the write. */
+async function holdFolder(tx: Pick<Db, 'select'>, folderId: string): Promise<void> {
+  const [folder] = await tx.select({ id: t.folders.id }).from(t.folders).where(eq(t.folders.id, folderId)).for('share')
+  if (!folder) throw new Error(`folder ${folderId} is gone`)
 }
 
 /** List a canvas in the Community gallery or describe it again (keeping its first listing date),
@@ -350,6 +361,7 @@ async function writeCanvasCopy(c: Canvas): Promise<void> {
      canvas compact in one turn is the whole-canvas work this server never does at once
      (2026-11-11). Each goes compact on its own first write; a read takes either form */
   await db.transaction(async (tx) => {
+    if (c.folderId) await holdFolder(tx, c.folderId)
     await tx.insert(t.canvases).values(insertColumns(c))
 
     if (c.frames.length) {

@@ -422,6 +422,9 @@ async function deleteWorkspace(id: string): Promise<void> {
   /* stored before memory changes: its canvases go back to their owners' personal spaces */
   const moved = await accessWrite(
     db.transaction(async (tx) => {
+      /* the workspace's row first, then its canvases': the order every access write takes them
+         in (server/db/persist.ts `writeCanvasAccess`), so the two never wait on each other */
+      await tx.select({ id: t.workspaces.id }).from(t.workspaces).where(eq(t.workspaces.id, id)).for('update')
       const rows = await tx
         .update(t.canvases)
         .set({ workspaceId: null, folderId: null })
