@@ -8,7 +8,7 @@ import { credentialsPath } from './project.ts'
  * on its free plan), and all three cost a call each to ask again, so an import by name after the
  * first one is the one `get_jsx` call. Tokens are kept with the hash Paper sends with every answer
  * and are asked for again when it moves; the artboard list is asked for again when a name is not
- * in it, when everything is imported, and under PAPER_REFRESH=1.
+ * in it, when everything is imported, and under `--refresh`.
  */
 
 export interface PaperArtboard {

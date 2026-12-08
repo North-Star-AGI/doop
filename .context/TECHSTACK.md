@@ -266,7 +266,7 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
     its own login client, which the MCP server refuses, so the CLI at once trades the refresh token for one made
     out to the server; tokens last five minutes and are renewed before use, kept in `paper.json` (0600) beside the
     Doop credentials, and go to Paper alone. `paper-logout` forgets them; `PAPER_TOKEN` is a token brought along.
-    `PAPER_FILE` names the file (name or id), needed where none is open, as on the remote server. Paper's designs
+    `--file` (or `PAPER_FILE`) names the file (name, id or link), needed where none is open, as on the remote server. Paper's designs
     name its tokens as `var(--…)` and its eleven token types are Doop's, so the tokens the imported artboards
     name are created on the canvas first (`create_tokens`; one the canvas already has is kept, and said when its
     value differs). `get_basic_info` lists 100 artboards at most; past that the rest are read as the page root's
@@ -275,7 +275,7 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
     `paper-cache.json` beside the credentials): a file named by id or link needs no lookup, a file's name,
     artboards and tokens are remembered, tokens the canvas already has are not asked for, and an artboard imported
     by name from a file read before is the one `get_jsx` call. The artboard list is asked for again when a name
-    is not in it, when everything is imported and under `PAPER_REFRESH=1`; tokens when the hash Paper sends with
+    is not in it, when everything is imported and under `--refresh`; tokens when the hash Paper sends with
     every answer has moved. When Paper stops answering part way, what was read is still imported, the rest is
     said, and the exit code is 1. `jsxToHtml` writes the HTML React DOM would render for the JSX
     without running it (literal attributes and `style` objects only; a variable, call, component or spread is a

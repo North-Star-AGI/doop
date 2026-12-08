@@ -36,6 +36,8 @@ export const OPTIONS = {
   skill: { type: 'boolean' },
   'no-browser': { type: 'boolean' },
   device: { type: 'boolean' },
+  file: { type: 'string' },
+  refresh: { type: 'boolean' },
 } as const
 
 export interface Flags {
@@ -71,6 +73,8 @@ export interface Flags {
   skill?: boolean
   'no-browser'?: boolean
   device?: boolean
+  file?: string
+  refresh?: boolean
 }
 
 /** What a command hands back: `text` for a reader, `data` for `--json`. */

@@ -26,12 +26,13 @@ import { slugOf } from './project.ts'
  */
 
 const USAGE = [
-  'doop import paper [artboard name or id…] [--page <page>] [-o <dir>]',
+  'doop import paper [artboard name or id…] --file <name, id or link> [--refresh] [--page <page>] [-o <dir>]',
   "doop import paper-login | paper-logout   sign in to Paper's remote server (no desktop app needed)",
   'doop import jsx <file.jsx>… [--name "Hero"] [--width 1440] [--height 900] [--page <page>] [-o <dir>]',
   '  -o <dir> writes the converted HTML there and creates no frame',
   '  PAPER_MCP names Paper\'s MCP server: a command (default "paper mcp") or its http URL',
-  '  PAPER_FILE names the Paper file (name, id or link) when none is open; PAPER_REFRESH=1 lists its artboards afresh; PAPER_TOKEN is the Bearer token an http server asks for',
+  '  --file names the Paper file, needed when none is open (also PAPER_FILE); --refresh lists its artboards afresh',
+  '  PAPER_TOKEN is the Bearer token an http server asks for',
 ]
 
 const PAPER_DEFAULT = 'paper mcp'
@@ -195,7 +196,7 @@ async function paperFiles(peer: Peer): Promise<PaperFile[]> {
   return listed.filter((entry) => entry.type === 'file')
 }
 
-/** The id of the file PAPER_FILE names, where it can be told without asking Paper: its link
+/** The id of the file `--file` names, where it can be told without asking Paper: its link
  *  (`app.paper.design/file/<id>/…`), its id, or a name an earlier import learned. */
 function knownFileId(cache: PaperCache, ref: string): string | undefined {
   const linked = /\/file\/([0-9A-Za-z]+)/.exec(ref)?.[1]
@@ -232,7 +233,7 @@ async function paperInfo(peer: Peer, fileId: string | undefined) {
       () => [],
     )
     throw usage(
-      'this Paper server has no file open: name one with PAPER_FILE (its name, id or link)',
+      'this Paper server has no file open: name one with --file (its name, id or link)',
       names.length ? `it has: ${names.join(', ')}` : undefined,
     )
   }
@@ -301,9 +302,10 @@ interface PaperRead {
  *  artboards it has are remembered (cli/doop/paperCache.ts), so an artboard imported by name from
  *  a file read before costs the one `get_jsx` call. */
 async function paperDesigns(context: Context, peer: Peer, cache: PaperCache, wanted: string[]): Promise<PaperRead> {
-  const ref = context.env.PAPER_FILE?.trim()
+  const ref = (context.flags.file ?? context.env.PAPER_FILE)?.trim()
   let fileId = ref ? (knownFileId(cache, ref) ?? (await findFileId(peer, cache, ref))) : undefined
-  const remembered = fileId && !context.env.PAPER_REFRESH ? cache[fileId]?.artboards : undefined
+  const remembered =
+    fileId && !context.flags.refresh && !context.env.PAPER_REFRESH ? cache[fileId]?.artboards : undefined
   let picked = remembered && wanted.length ? wanted.map((name) => artboardNamed(remembered, name)) : []
   const fromMemory = picked.length > 0 && picked.every(Boolean)
   if (!fromMemory) {
@@ -343,11 +345,7 @@ async function paperDesigns(context: Context, peer: Peer, cache: PaperCache, wan
         break
       }
       throw fromMemory
-        ? new CliError(
-            error.message,
-            error.exitCode,
-            'if the artboard changed in Paper, run again with PAPER_REFRESH=1',
-          )
+        ? new CliError(error.message, error.exitCode, 'if the artboard changed in Paper, run again with --refresh')
         : error
     }
     const read = paperAnswer(answer)

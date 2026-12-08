@@ -233,21 +233,26 @@ describe.skipIf(!findBrowserPath())('importing from Paper', () => {
   it('asks Paper for one thing, the markup, once it knows the file', async () => {
     const fresh = mkdtempSync(join(tmpdir(), 'doop-paper-cache-'))
     const log = join(fresh, 'calls.log')
-    const env = { PAPER_FILE: 'fixture', PAPER_LOG: log, DOOP_CONFIG_DIR: fresh }
+    const env = { PAPER_LOG: log, DOOP_CONFIG_DIR: fresh }
     const calls = () => {
       const made = readFileSync(log, 'utf8').trim().split('\n')
       rmSync(log)
       return made
     }
     try {
-      await doop(['import', 'paper', 'pricing', '-o', 'first'], env)
+      await doop(['import', 'paper', 'pricing', '--file=fixture', '-o', 'first'], env)
       expect(calls()).toEqual(['list_resources', 'get_basic_info', 'get_jsx', 'get_tokens'])
-      await doop(['import', 'paper', 'pricing', '-o', 'second'], env)
+      await doop(['import', 'paper', 'pricing', '--file=fixture', '-o', 'second'], env)
       expect(calls()).toEqual(['get_jsx'])
       expect(readFileSync(join(work, 'second/pricing.html'), 'utf8')).toContain('--color-accent:#7C8CFF')
       /* an artboard it has not heard of is looked for in a fresh list */
-      await expect(doop(['import', 'paper', 'nope', '-o', 'third'], env)).rejects.toMatchObject({ code: 5 })
+      await expect(doop(['import', 'paper', 'nope', '--file', 'fixture', '-o', 'third'], env)).rejects.toMatchObject({
+        code: 5,
+      })
       expect(calls()).toEqual(['get_basic_info'])
+      /* asked to, it lists the artboards again */
+      await doop(['import', 'paper', 'pricing', '--file', 'fixture', '--refresh', '-o', 'fourth'], env)
+      expect(calls()).toEqual(['get_basic_info', 'get_jsx'])
     } finally {
       rmSync(fresh, { recursive: true, force: true })
     }
