@@ -232,7 +232,20 @@ export async function createFolder(
     createdAt: now,
     updatedAt: now,
   }
-  await accessWrite(db.insert(t.folders).values({ ...folder, access: storedAccess(folder.access) }))
+  await accessWrite(
+    db.transaction(async (tx) => {
+      /* its parent is held while it is made: one deleted meanwhile takes no subfolder (`deleteFolder`) */
+      if (parentId) {
+        const [parent] = await tx
+          .select({ id: t.folders.id })
+          .from(t.folders)
+          .where(eq(t.folders.id, parentId))
+          .for('share')
+        if (!parent) throw new Error(`folder ${parentId} is gone`)
+      }
+      await tx.insert(t.folders).values({ ...folder, access: storedAccess(folder.access) })
+    }),
+  )
   folderRecords.set(folder.id, folder)
   return folder
 }
@@ -265,18 +278,35 @@ export async function setFolderAccess(folder: FolderRecord, access: FolderAccess
   accessChanged(folder.workspaceId)
 }
 
-/** Remove an empty folder (the caller checks it holds no canvases or subfolders)
- *  with its grants. */
-export async function deleteFolder(folder: FolderRecord): Promise<void> {
-  await accessWrite(
+/** Remove an empty folder with its grants. False, and nothing removed, when it holds a canvas or
+ *  a subfolder as the database has them: the folder's row is taken first, which a move into it and
+ *  a subfolder made in it hold (`persist.writeCanvasAccess`, `createFolder`), so one that lands
+ *  while this runs is either seen here or refused there. */
+export async function deleteFolder(folder: FolderRecord): Promise<boolean> {
+  const deleted = await accessWrite(
     db.transaction(async (tx) => {
+      await tx.select({ id: t.folders.id }).from(t.folders).where(eq(t.folders.id, folder.id)).for('update')
+      const [canvas] = await tx
+        .select({ id: t.canvases.id })
+        .from(t.canvases)
+        .where(eq(t.canvases.folderId, folder.id))
+        .limit(1)
+      const [child] = await tx
+        .select({ id: t.folders.id })
+        .from(t.folders)
+        .where(eq(t.folders.parentId, folder.id))
+        .limit(1)
+      if (canvas || child) return false
       await tx.delete(t.folderGrants).where(eq(t.folderGrants.folderId, folder.id))
       await tx.delete(t.folders).where(eq(t.folders.id, folder.id))
+      return true
     }),
   )
+  if (!deleted) return false
   folderRecords.delete(folder.id)
   grants.delete(folder.id)
   accessChanged(folder.workspaceId)
+  return true
 }
 
 /** Share a top-level folder with a person or group at `role`, or (null) stop.

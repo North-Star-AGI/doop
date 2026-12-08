@@ -199,13 +199,15 @@ export async function writeCanvasAccess(
   change: CanvasAccessChange,
 ): Promise<{ linkClosed: boolean }> {
   return db.transaction(async (tx) => {
-    const [row] = await tx
-      .select({ workspaceId: t.canvases.workspaceId, linkAccess: t.canvases.linkAccess })
+    /* rows are locked workspace, folder, canvas: the order a workspace's sharing policy takes
+       its row and its canvases' in (server/workspaces.ts `setLinkSharing`), so the two never
+       wait on each other. Which workspace is read first, without a lock */
+    const [filed] = await tx
+      .select({ workspaceId: t.canvases.workspaceId })
       .from(t.canvases)
       .where(eq(t.canvases.id, canvasId))
-      .for('update')
-    if (!row) throw new Error(`canvas ${canvasId} has no row`)
-    const workspaceId = change.workspaceId !== undefined ? change.workspaceId : row.workspaceId
+    if (!filed) throw new Error(`canvas ${canvasId} has no row`)
+    const workspaceId = change.workspaceId !== undefined ? change.workspaceId : filed.workspaceId
     const [workspace] = workspaceId
       ? await tx
           .select({ linkSharing: t.workspaces.linkSharing })
@@ -213,6 +215,25 @@ export async function writeCanvasAccess(
           .where(eq(t.workspaces.id, workspaceId))
           .for('share')
       : []
+    /* a folder it is filed in is held too: one deleted meanwhile takes no canvas
+       (server/folders.ts `deleteFolder` takes the same row) */
+    if (change.folderId) {
+      const [folder] = await tx
+        .select({ id: t.folders.id })
+        .from(t.folders)
+        .where(eq(t.folders.id, change.folderId))
+        .for('share')
+      if (!folder) throw new Error(`folder ${change.folderId} is gone`)
+    }
+    const [row] = await tx
+      .select({ workspaceId: t.canvases.workspaceId, linkAccess: t.canvases.linkAccess })
+      .from(t.canvases)
+      .where(eq(t.canvases.id, canvasId))
+      .for('update')
+    if (!row) throw new Error(`canvas ${canvasId} has no row`)
+    /* moved between the two reads: the policy read above is another workspace's */
+    if (change.workspaceId === undefined && row.workspaceId !== filed.workspaceId)
+      throw new Error(`canvas ${canvasId} changed workspace while its access was written`)
     const { linkAccess, ...rest } = change
     const stored = linkAccess !== undefined ? (storedLinkAccess(linkAccess) ?? null) : row.linkAccess
     const closed = workspace?.linkSharing === 'off'

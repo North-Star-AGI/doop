@@ -524,7 +524,16 @@ async function recheckOpenAccess() {
   forgetPeopleAccess()
   const seq = ++rechecks
   for (const conn of conns.values()) conn.recheck = seq
-  await recheckConnections([...new Set([...conns.values()].map((conn) => conn.canvasId))], seq, { quiet: true })
+  try {
+    await recheckConnections([...new Set([...conns.values()].map((conn) => conn.canvasId))], seq, { quiet: true })
+  } catch (error) {
+    /* a connection an access change paused (`refreshRoomRoles`) is this check's to let through
+       since it took its number: one it could not decide rejoins, and its join reads its access,
+       rather than waiting, unheard, for a later check */
+    for (const conn of conns.values())
+      if (conn.recheck === seq && held.has(conn.ws)) conn.ws.close(1011, 'access re-check failed')
+    throw error
+  }
 }
 
 setInterval(

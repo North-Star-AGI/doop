@@ -144,7 +144,9 @@ export function registerFolderTools(server: McpServer, ctx: FolderToolContext): 
         return err(
           `the folder "${folder.name}" is not empty${canvases ? ` (${canvases} canvas${canvases === 1 ? '' : 'es'})` : ' (it has subfolders)'}: move or delete what is in it first. Nothing was deleted.`,
         )
-      await folders.deleteFolder(folder)
+      /* and again as it is deleted: something filed in it meanwhile keeps it */
+      if (!(await folders.deleteFolder(folder)))
+        return err(`the folder "${folder.name}" is not empty: move or delete what is in it first. Nothing was deleted.`)
       return text({ deleted: true, id: folder.id, name: folder.name })
     },
   )

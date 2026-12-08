@@ -220,7 +220,9 @@ folderRouter.delete('/:id/folders/:folderId', async (req, res) => {
   /* emptied first, so nothing in it is ever shown to more people by accident */
   if (store.countFolderCanvases(folder.id) || folders.hasSubfolders(folder.id))
     return res.status(409).json({ error: 'folder_not_empty', message: 'move or delete what is in it first' })
-  await folders.deleteFolder(folder)
+  /* and again as it is deleted: something filed in it meanwhile keeps it */
+  if (!(await folders.deleteFolder(folder)))
+    return res.status(409).json({ error: 'folder_not_empty', message: 'move or delete what is in it first' })
   res.json({ ok: true })
 })
 
