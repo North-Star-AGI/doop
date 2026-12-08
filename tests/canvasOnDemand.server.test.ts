@@ -71,6 +71,24 @@ it('joins the room of a dropped canvas, and Home lists it with its frames and pr
   expect(await owner.joinWs(canvas.id)).toEqual({ kind: 'init' })
 }, 60_000)
 
+it('answers a comment by its id once its canvas left memory', async () => {
+  const opened: Canvas = await (await owner.get(`/api/canvases/${canvas.id}`)).json()
+  const posted = await owner.post(`/api/canvases/${canvas.id}/comments`, {
+    pageId: opened.pages?.[0]?.id,
+    x: 0,
+    y: 0,
+    text: 'Look here',
+  })
+  expect(posted.status, await posted.clone().text()).toBe(200)
+  const note = (await posted.json()) as { id: string }
+  await expect.poll(inMemory, { timeout: 15_000, interval: 250 }).toBe(atBoot)
+
+  /* the route names only the comment: its canvas is found by the comment's row and opened */
+  expect((await owner.post(`/api/comments/${note.id}/replies`, { text: 'Seen' })).status).toBe(200)
+  await expect.poll(inMemory, { timeout: 15_000, interval: 250 }).toBe(atBoot)
+  expect((await owner.post(`/api/comments/${note.id}/resolve`, {})).status).toBe(200)
+}, 60_000)
+
 it('reads a dropped library again when a canvas of its workspace opens, and the canvases an import reads', async () => {
   const workspaceId = ((await (await owner.post('/api/workspaces', { name: 'Team' })).json()) as { id: string }).id
   const made = async (name: string, inWorkspace: boolean) =>

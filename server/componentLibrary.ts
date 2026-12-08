@@ -200,7 +200,8 @@ function publishedSnapshot(canvasId: string, componentId: string): LibraryCompon
 /** The snapshot a linked definition follows, while its library still serves this canvas. */
 export function originOf(canvas: LibraryUser, def: ComponentDef): LibraryComponent | undefined {
   if (!def.source?.library) return undefined
-  const source = store.getCanvas(def.source.canvasId)
+  /* a library that could not be read with the canvas (`loadReach` leaves it out) offers nothing */
+  const source = store.canvasIfLoaded(def.source.canvasId)
   if (!source || !serves(source, canvas)) return undefined
   return publishedSnapshot(def.source.canvasId, def.source.componentId)
 }

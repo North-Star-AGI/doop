@@ -341,7 +341,7 @@ function libraryLink(def: ComponentDef) {
   return {
     library: {
       canvas_id: canvasId,
-      name: store.getCanvas(canvasId)?.name ?? canvasId,
+      name: store.canvasIfLoaded(canvasId)?.name ?? canvasId,
       /* the publication this follows; `rev` beside it counts changes on this canvas */
       rev: def.source!.rev,
     },

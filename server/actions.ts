@@ -981,7 +981,7 @@ async function locateComment(commentId: string): Promise<ElementComment | undefi
     return loaded
   }
   const canvasId = await persist.readCommentCanvas(commentId)
-  if (!canvasId) return undefined
+  if (!canvasId || !(await store.open(canvasId))) return undefined
   await loadComments(canvasId)
   return loadedComment(commentId)
 }
