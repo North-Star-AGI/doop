@@ -1163,6 +1163,19 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   a 12 GB heap cap; on 2026-11-16 a canvas of 804 frames on 31 pages (163 MB of HTML, its heaviest page 33
   frames and 19 MB) could not open, since its init carried every page. Tests: `lazyFrameHtml.test.ts`,
   `lazyFrameHtmlHttp.test.ts` (a restart, then REST, the room, MCP and an idle drop), `pageLoadingHttp.test.ts`.
+- Canvases on demand (`CANVASES_ON_DEMAND`, off by default; `server/store.ts`): with it on, a whole canvas
+  (its metadata, components and tokens) leaves memory once nothing has used it for `CANVAS_IDLE_MS`, and is
+  read again from Postgres where work on it starts. `store.open(canvasId)` is the entry point's way to a
+  canvas (`openFrame` for one that names a frame alone); every load opens first, and the REST middleware,
+  the room join, MCP tools, resident sweeps, automations and the notice jobs open and hold theirs.
+  `store.getCanvas` of a canvas that is not in memory throws `CanvasNotLoadedError` (one known to have no
+  row answers undefined), and `store.canvasIfLoaded` is for a reader that only prefers the in-memory copy
+  to a row. Reading another canvas's components goes through `store.loadOthers` and
+  `componentsIfLoaded` / `tokensIfLoaded`; what a canvas reaches into (its workspace's libraries, the
+  canvases its linked components come from: `contentReachOf`, `openWorkspaceLibraries` in
+  `server/componentLibrary.ts`) is read with it and stays while it is in use. A canvas is never dropped
+  with a write pending, a room open, a hold, a load or a page copy in flight. Tests:
+  `canvasOnDemand.test.ts`, `canvasOnDemand.server.test.ts`, `canvasOnDemandAgents.server.test.ts`.
 - Pages over the room (`server/index.ts`, `src/lib/ws.ts`, `src/lib/pages.ts`): a browser's `join` says
   `pagesOnDemand` and names the page it opens on (`pageId`: the page it shows on a rejoin or the URL names;
   `frameId`: a frame the URL links), which the server resolves with the browser's own rule (`openingPageId`,
