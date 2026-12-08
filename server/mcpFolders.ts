@@ -8,7 +8,6 @@ import * as actions from './actions.ts'
 import * as folders from './folders.ts'
 import { afterCommit, checkpoint } from './journal.ts'
 import { store } from './store.ts'
-import * as userEvents from './userEvents.ts'
 import * as workspaces from './workspaces.ts'
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean }
@@ -187,7 +186,9 @@ export function registerFolderTools(server: McpServer, ctx: FolderToolContext): 
             : "this account cannot add canvases to the workspace's top level",
         )
       if (!store.setFolder(canvas.id, folder?.id)) return err('the canvas could not be moved')
-      afterCommit(() => userEvents.notifyUsers(workspaces.workspaceMemberIds(workspaceId), { type: 'canvases' }))
+      /* the people who have it open get their new role (or are shown out of a folder they may not see),
+         and the members' dashboards refetch (server/index.ts, `folders.onAccessChanged`) */
+      afterCommit(() => folders.accessChanged(workspaceId))
       return moved()
     },
   )

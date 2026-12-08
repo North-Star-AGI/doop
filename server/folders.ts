@@ -386,8 +386,7 @@ export async function dropMember(workspaceId: string, userId: string): Promise<v
     .map((g) => g.id)
     .filter((id) => groupMembers.get(id)?.has(userId))
   const folderIds = foldersIn(workspaceId).map((f) => f.id)
-  for (const id of groupIds) unindexMember(id, userId)
-  for (const id of folderIds) grants.get(id)?.delete(grantKey('user', userId))
+  /* the rows first: if they cannot be deleted memory still has them, and the removal can be tried again */
   await db.transaction(async (tx) => {
     if (groupIds.length)
       await tx
@@ -404,6 +403,8 @@ export async function dropMember(workspaceId: string, userId: string): Promise<v
           ),
         )
   })
+  for (const id of groupIds) unindexMember(id, userId)
+  for (const id of folderIds) grants.get(id)?.delete(grantKey('user', userId))
 }
 
 /** A workspace was deleted: its folders, grants and groups go with it. */

@@ -46,6 +46,20 @@ function joinRoom(client: Client, canvasId: string): Promise<{ role?: unknown; a
 }
 
 /** One stateless MCP tools/call, authenticated with an agent key. */
+/** Stays in the canvas's room after its `init`, and answers the code the server closes it with. */
+function closedBy(client: Client, canvasId: string): Promise<{ joined: Promise<void>; closed: Promise<number> }> {
+  const ws = new WebSocket(`ws://localhost:${server.port}/ws`, { headers: { Cookie: client.header() } })
+  ws.on('open', () =>
+    ws.send(JSON.stringify({ type: 'join', canvasId, clientId: `t-${Math.random()}`, name: 't', kind: 'user' })),
+  )
+  const joined = new Promise<void>((resolve, reject) => {
+    ws.on('message', (raw) => (JSON.parse(String(raw)) as RoomMessage).type === 'init' && resolve())
+    ws.on('close', (code) => reject(new Error(`closed before init: ${code}`)))
+  })
+  const closed = new Promise<number>((resolve) => ws.on('close', (code) => resolve(code)))
+  return Promise.resolve({ joined, closed })
+}
+
 async function mcpCall(secret: string, name: string, args: Record<string, unknown>) {
   const res = await fetch(`${server.base}/mcp`, {
     method: 'POST',
@@ -320,6 +334,14 @@ describe('folders and groups', () => {
     const out = await mcpCall(marketerKey, 'move_canvas', { canvas_id: deck, folder_id: null })
     expect(out.isError, out.text).toBe(false)
     expect(JSON.parse(out.text)).not.toHaveProperty('folder_id')
+
+    /* moved into a folder someone with it open may not see, they are shown out of its room */
+    const open = await closedBy(marketer, deck)
+    await open.joined
+    const hidden = await mcpCall(adminKey, 'move_canvas', { canvas_id: deck, folder_id: boardId })
+    expect(hidden.isError, hidden.text).toBe(false)
+    expect(await open.closed).toBe(4403)
+    expect((await mcpCall(adminKey, 'move_canvas', { canvas_id: deck, folder_id: null })).isError).toBe(false)
     expect((await mcpCall(marketerKey, 'delete_folder', { folder_id: campaigns.id })).isError).toBe(true)
     expect((await mcpCall(marketerKey, 'delete_folder', { folder_id: spring.id })).isError).toBe(false)
     expect((await mcpCall(adminKey, 'delete_folder', { folder_id: campaigns.id })).isError).toBe(false)

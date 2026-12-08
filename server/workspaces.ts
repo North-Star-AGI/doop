@@ -571,11 +571,13 @@ export async function removeMember(workspaceId: string, userId: string): Promise
   const ws = records.get(workspaceId)
   const map = members.get(workspaceId)
   if (!ws || !map?.has(userId)) return false
+  /* their groups and folder grants go first: if that fails they are still a member, and removing them again
+     tries both; the other way round a failure left grants behind that a later invite would have revived */
+  await folders.dropMember(workspaceId, userId)
   await db
     .delete(t.workspaceMembers)
     .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId)))
   map.delete(userId)
-  await folders.dropMember(workspaceId, userId)
   /* and their open rooms there: the canvases they made in it are the workspace's */
   folders.accessChanged(workspaceId)
   reconcileSeats(ws)
