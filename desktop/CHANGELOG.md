@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.16.0](https://github.com/doop-design/doop/compare/desktop-v0.15.2...desktop-v0.16.0) (2026-12-08)
+
+
+### Features
+
+* **agent:** Mistral integration — Le Chat subscription, API key, server free tier, Vibe in Connect AI ([#761](https://github.com/doop-design/doop/issues/761)) ([f2dfee0](https://github.com/doop-design/doop/commit/f2dfee079634b19773ddf2d06b5e607d66d67c87))
+* **desktop:** run canvas tasks on OpenCode over ACP ([#779](https://github.com/doop-design/doop/issues/779)) ([18049d3](https://github.com/doop-design/doop/commit/18049d3cfc66d8e932463210f6d2dc24b75039d8))
+
+
+### Bug Fixes
+
+* **desktop:** let files dropped from Explorer reach the page on Windows ([#839](https://github.com/doop-design/doop/issues/839)) ([ae70757](https://github.com/doop-design/doop/commit/ae707576f7c33805486d821081515e2eee87780a))
+
 ## [0.15.2](https://github.com/doop-design/doop/compare/desktop-v0.15.1...desktop-v0.15.2) (2026-12-02)
 
 
