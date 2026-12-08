@@ -257,7 +257,7 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
     `--skill`, `.claude/skills/doop/SKILL.md`.
   - `doop import` (`cli/doop/importDesign.ts`, `shared/jsxToHtml.ts`, `cli/doop/mcpPeer.ts`; a proof of concept):
     designs made elsewhere land as frames, converted by rule, with no model. `import jsx <file>…` takes static JSX;
-    `import paper <artboard id or name>…` (or `--all`; with neither it refuses, since every artboard is a rationed call, and a name several artboards carry is refused in favour of an id) reads a Paper file through Paper's own MCP server as a plain JSON-RPC client:
+    `import paper --id <artboard id>…` (one `get_jsx` call each and no list, even on a machine that never read the file; or artboard names, or `--all`; with neither it refuses, since every artboard is a rationed call, and a name several artboards carry is refused in favour of an id) reads a Paper file through Paper's own MCP server as a plain JSON-RPC client:
     `get_basic_info`, `get_jsx` (inline styles, no node ids) per artboard, then `get_tokens`. Which Paper:
     `PAPER_MCP` (a command or an http URL), else the remote server this machine signed in to, else `paper mcp`,
     the desktop app's bridge. `doop import paper login` (`cli/doop/paperAuth.ts`) signs in to the remote

@@ -57,7 +57,7 @@ edit_frame_html are pull, edit the file, push; get_frame_screenshot is \`doop sc
 inspect_frame is \`doop inspect\`; export_frame is \`doop export\`; get_feedback is \`doop wait\`;
 upload_asset is \`doop asset upload\`; get_component / create_component / update_component are the
 files in designs/components/ and get_component_preview is \`doop screenshot\` on one of them.
-Designs made in Paper, or static JSX files, become frames by rule with \`doop import\` (\`doop import --help\`; \`doop import paper list --file <file>\` shows a file's artboards, and each one imported is one of the few calls Paper allows a week, so import by id, not --all).
+Designs made in Paper, or static JSX files, become frames by rule with \`doop import\` (\`doop import --help\`; \`doop import paper list --file <file>\` shows a file's artboards, and each one imported is one of the few calls Paper allows a week, so import with --id, not --all).
 Instance overrides, libraries, comments, prototypes, other imports and searches go through \`doop call\`. Add --json to any command for one JSON document on stdout.
 `
 

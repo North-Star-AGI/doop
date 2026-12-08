@@ -253,6 +253,22 @@ describe.skipIf(!findBrowserPath())('importing from Paper', () => {
     }
   })
 
+  it('imports an artboard by id and a file link in one call, on a machine that never saw the file', async () => {
+    const fresh = mkdtempSync(join(tmpdir(), 'doop-paper-id-'))
+    const log = join(fresh, 'calls.log')
+    try {
+      const out = await doop(
+        ['import', 'paper', '--file', 'https://app.paper.design/file/FILE1/p-1-0', '--id', '2-0', '-o', 'by-link'],
+        { PAPER_LOG: log, DOOP_CONFIG_DIR: fresh },
+      )
+      expect(out).toMatch(/converted\s+Paper 2-0\s+1440×900/)
+      expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['get_jsx'])
+      await expect(doop(['import', 'paper', 'hero', '--id', '2-0'])).rejects.toMatchObject({ code: 2 })
+    } finally {
+      rmSync(fresh, { recursive: true, force: true })
+    }
+  })
+
   it('asks Paper for one thing, the markup, once it knows the file', async () => {
     const fresh = mkdtempSync(join(tmpdir(), 'doop-paper-cache-'))
     const log = join(fresh, 'calls.log')

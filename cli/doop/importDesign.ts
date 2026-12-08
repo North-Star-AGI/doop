@@ -26,7 +26,8 @@ import { slugOf } from './project.ts'
  */
 
 const USAGE = [
-  'doop import paper <artboard id or name>… --file <name, id or link> [--page <page>] [-o <dir>]',
+  'doop import paper --id <artboard id>… --file <name, id or link> [--name "Hero"] [--page <page>] [-o <dir>]',
+  'doop import paper <artboard name>… --file <…>    by name, which takes the artboard list first',
   'doop import paper --all --file <…>     every artboard of the file (one Paper call each)',
   "doop import paper list --file <…>      the file's artboards with their ids; imports nothing",
   "doop import paper login | logout       sign in to Paper's remote server (no desktop app needed)",
@@ -34,6 +35,7 @@ const USAGE = [
   '',
   'Options',
   '  --file <name, id or link>  the Paper file, needed when none is open (also PAPER_FILE)',
+  '  --id <artboard id>         the artboard to import, as `list` shows it; repeat for several. One Paper call each',
   '  --refresh                  ask Paper for the artboard list again instead of the remembered one',
   '  -o <dir>                   only convert: write the HTML there and create no frame',
   '',
@@ -294,7 +296,7 @@ function artboardNamed(artboards: PaperArtboard[], ref: string): PaperArtboard |
   const named = artboards.filter((artboard) => artboard.name.toLowerCase() === ref.toLowerCase())
   if (named.length > 1)
     throw usage(
-      `${named.length} artboards are named "${ref}": name the one you mean by its id`,
+      `${named.length} artboards are named "${ref}": pass the one you mean as --id`,
       `${artboardTable(named.slice(0, 12)).join('\n')}${named.length > 12 ? '\n…' : ''}\n\`doop import paper list\` shows them all`,
     )
   return named[0]
@@ -365,7 +367,16 @@ async function paperDesigns(context: Context, peer: Peer, cache: PaperCache, wan
   let fileId = ref ? (knownFileId(cache, ref) ?? (await findFileId(peer, cache, ref))) : undefined
   const remembered =
     fileId && !context.flags.refresh && !context.env.PAPER_REFRESH ? cache[fileId]?.artboards : undefined
-  let picked = remembered && wanted.length ? wanted.map((name) => artboardNamed(remembered, name)) : []
+  /* an id needs no list: Paper is asked for that artboard's markup and nothing else. Its name is
+     the one remembered, else the one given, else the id */
+  const ids = context.flags.id ?? []
+  let picked: (PaperArtboard | undefined)[] = ids.length
+    ? ids.map(
+        (id) => remembered?.find((artboard) => artboard.id === id) ?? { id, name: context.flags.name ?? `Paper ${id}` },
+      )
+    : remembered && wanted.length
+      ? wanted.map((name) => artboardNamed(remembered, name))
+      : []
   const fromMemory = picked.length > 0 && picked.every(Boolean)
   if (!fromMemory) {
     const listed = await listArtboards(context, peer, cache, fileId)
@@ -555,9 +566,11 @@ export async function importDesign(context: Context): Promise<Outcome> {
     /* `list`, `login` and `logout` alone are commands: an artboard of such a name goes by its id */
     const listing = rest[0] === 'list' && rest.length === 1
     /* every artboard is one call each of the few Paper allows a week: never by leaving names out */
-    if (!listing && !rest.length && !context.flags.all)
+    const ids = context.flags.id ?? []
+    if (ids.length && (rest.length || context.flags.all)) throw usage('--id goes without artboard names or --all')
+    if (!listing && !rest.length && !ids.length && !context.flags.all)
       throw usage(
-        'name the artboards to import, or pass --all for every one in the file',
+        'say which artboards to import with --id (or by name), or pass --all for every one in the file',
         '`doop import paper list` shows them with their ids',
       )
     if (context.flags.all && rest.length) throw usage('--all takes no artboard names')
