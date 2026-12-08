@@ -76,7 +76,7 @@ Inspector's toggle and the frame menu's item are disabled without it.
   add canvases where it goes.
 - Any change to who may see what in a workspace (folder access, grants, groups, a member's role or departure, the
   approval setting) refreshes every open room in it (`refreshRoomRoles`: new role and approver flag, 4403 for anyone
-  left out), revokes actor sockets so they reconnect with their new role, and pings the members' dashboards.
+  left out) and pings the members' dashboards.
 
 ## Lists and mail
 

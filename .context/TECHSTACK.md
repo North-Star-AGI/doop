@@ -1985,6 +1985,21 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
 
 ## 6. Build and Dependency Management
 
+- Folders, user groups and approvers (`.context/specs/folders-and-groups.md`, `shared/folders.ts`,
+  `server/folders.ts`, `server/folderRoutes.ts`, `src/components/FolderModals.tsx`,
+  `src/components/WorkspaceGroups.tsx`): a workspace's canvases are filed in folders (`canvases.folder_id`,
+  nested up to `MAX_FOLDER_DEPTH`), and access is set on top-level folders only: a level for the workspace's
+  other members (`none` makes it private) plus grants (`folder_grants`) to people and user groups
+  (`user_groups`, `user_group_members`) at `view`, `comment`, `edit` or `approve`. `canvasRole` takes the highest
+  of what applies; a workspace's owner and admins approve everywhere. Inside a workspace, having made a canvas
+  grants nothing by itself, so a member who leaves loses the canvases they made there. An invite to one canvas
+  carries a role (`canvas_members.role`). A workspace can keep frame sign-off to approvers
+  (`workspaces.approvals`) and keep its members' new canvases out of personal spaces
+  (`workspaces.personal_canvases`). Migration 0071. In memory beside workspace membership, written once the
+  operation commits; a change refreshes the open rooms' roles. Agents: `list_folders`, `create_folder`,
+  `update_folder`, `delete_folder` (refused while the folder holds canvases or subfolders), `move_canvas`,
+  `delete_canvas` (`server/mcpFolders.ts`); who a folder is shared with and the groups stay in the app. Tests:
+  `folders.server.test.ts`, `folderWrites.test.ts`.
 - Canvas access: `canvasRole` in `server/access.ts` gives owners, members and workspace members
   edit, and share-link visitors the link's level (`none` / `view` / `comment` / `edit`). REST,
   the WebSocket room and MCP gate reads, comments and writes on it separately; spec in
