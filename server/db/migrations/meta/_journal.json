@@ -498,6 +498,13 @@
       "when": 1796690490081,
       "tag": "0071_folders_and_groups",
       "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1796693736675,
+      "tag": "0072_canvas_previews",
+      "breakpoints": true
     }
   ]
 }

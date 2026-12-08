@@ -1487,6 +1487,7 @@ const SHARED_PARAMETERS = {
     describe: { expectedPages: 'The ordered pages as you last saw them' },
   }),
   get_prototype: residentParameters(TOOL_SHAPES.get_prototype),
+  set_canvas_thumbnail: residentParameters(TOOL_SHAPES.set_canvas_thumbnail),
   set_prototype_start: residentParameters(TOOL_SHAPES.set_prototype_start, {
     describe: { pageId: "The page; defaults to the start frame's page (the first page when clearing)" },
   }),
@@ -1746,6 +1747,12 @@ const TOOLS: Anthropic.Tool[] = [
     description:
       "Choose the frame a page's clickable prototype starts on (the player at /c/<canvas>/proto opens there). Pass null as frame_id to clear it; the flow then starts on the page's top-left frame.",
     input_schema: jsonSchemaOf(SHARED_PARAMETERS.set_prototype_start),
+  },
+  {
+    name: 'set_canvas_thumbnail',
+    description:
+      'Pick the frame people see for this canvas on their dashboards and in search ("Set as thumbnail"): the strongest direction, the finished cover. Pass null as frame_id to go back to the default, the first frame of the first page.',
+    input_schema: jsonSchemaOf(SHARED_PARAMETERS.set_canvas_thumbnail),
   },
   {
     name: 'screenshot_frame',

@@ -1324,6 +1324,22 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
   )
 
   server.registerTool(
+    'set_canvas_thumbnail',
+    {
+      title: 'Set the canvas thumbnail',
+      description:
+        'Pick the frame people see for this canvas on their dashboards and in search, as Figma\'s "Set as thumbnail" does: your strongest direction, the finished cover. Pass frame_id null to go back to the default, the first frame of the first page. get_canvas reports it as `thumbnailFrameId`.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      inputSchema: {
+        canvas_id: z.string(),
+        ...TOOL_SHAPES.set_canvas_thumbnail,
+        agent_name: agentName,
+      },
+    },
+    sharedHandler('set_canvas_thumbnail'),
+  )
+
+  server.registerTool(
     'set_prototype_start',
     {
       title: 'Set a prototype flow start',

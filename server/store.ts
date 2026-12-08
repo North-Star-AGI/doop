@@ -2,6 +2,7 @@ import { nanoid } from 'nanoid'
 import { canvasPages, copyPageName, framePageId, pageFrames } from '../shared/pages.ts'
 import * as persist from './db/persist.ts'
 import type { CanvasRole, LinkAccess } from '../shared/canvasRole.ts'
+import { isCanvasElementHtml, pickPreviewFrame } from '../shared/canvasPreview.ts'
 import { MAX_GUIDES } from '../shared/guides.ts'
 import { remapFrameTargets } from '../shared/prototype.ts'
 import {
@@ -184,9 +185,14 @@ class Store {
   /** The canvas row is written once per transaction, with what the canvas holds by then. */
   private saveCanvasLater(c: Canvas) {
     afterCommit(() => {
-      if (this.canvases.get(c.id) === c) persist.saveCanvas(c)
+      if (this.canvases.get(c.id) !== c) return
+      this.refreshPreview(c)
+      persist.saveCanvas(c)
     }, `canvas:${c.id}`)
   }
+
+  /** canvases whose preview is worked out even if that reads frames (the thumbnail changed) */
+  private previewWanted = new Set<string>()
 
   /** Store a change of who may open the canvas before memory changes (`accessWrite`: it throws
    *  AccessNotSaved when Postgres did not take it, and nothing changes). Memory then follows the
@@ -284,6 +290,7 @@ class Store {
     if (!this.canvases.has(canvasId)) return undefined
     this.loads.set(canvasId, (this.loads.get(canvasId) ?? 0) + 1)
     try {
+      let read = false
       /* what is kept with an open canvas comes with it */
       await this.loadContent(canvasId)
       /* a frame moved onto these pages while their HTML was read is read in turn */
@@ -296,10 +303,14 @@ class Store {
           canvasId,
           missing.map((frame) => frame.id),
         )
+        read = true
       }
       const canvas = this.canvases.get(canvasId)
       if (!canvas) return undefined
       this.touchPages(canvasId, this.pagesOf(canvas, pageIds, frameIds))
+      /* more of the canvas is in memory now: its preview may be worked out, and
+         is saved if it moved (a canvas last changed before previews were stored) */
+      if ((read || this.previewWanted.has(canvasId)) && this.refreshPreview(canvas)) persist.saveCanvas(canvas)
       return canvas
     } finally {
       const left = (this.loads.get(canvasId) ?? 1) - 1
@@ -764,10 +775,62 @@ class Store {
       createdAt: c.createdAt,
       updatedAt: c.updatedAt,
       frameCount: c.frames.length,
-      /* most recently touched frame — the home dashboard renders it as the
-         canvas preview via the public /i/ image pipeline */
-      previewFrameId: c.frames.length ? c.frames.reduce((a, b) => (b.updatedAt > a.updatedAt ? b : a)).id : undefined,
+      /* the dashboards render it through the public /i/ image pipeline */
+      previewFrameId: this.previewFrameOf(c),
     }
+  }
+
+  /** The frame to preview a canvas by: the one worked out last time it was
+   *  loaded and changed (none when '': nothing on it to show); before that (a
+   *  canvas not loaded since previews were stored), the most recently edited frame. */
+  previewFrameOf(c: Canvas): string | undefined {
+    if (c.previewFrameId !== undefined)
+      return c.previewFrameId && this.frameIndex.get(c.previewFrameId) === c.id ? c.previewFrameId : undefined
+    return c.frames.length ? c.frames.reduce((a, b) => (b.updatedAt > a.updatedAt ? b : a)).id : undefined
+  }
+
+  /** Work the preview frame out again (shared/canvasPreview.ts). Telling a
+   *  standalone shape from a frame takes its HTML: when a frame it needs is not
+   *  in memory the preview stays as it is, unless the thumbnail just changed
+   *  (`previewWanted`), when those frames are read and it is worked out then.
+   *  Derived state, so it is set outside the undo record; true if it moved. */
+  private refreshPreview(c: Canvas): boolean {
+    const pick = pickPreviewFrame(c, (frame) => (htmlLoaded(frame) ? isCanvasElementHtml(frame.html) : undefined))
+    if ('unknown' in pick) {
+      if (this.previewWanted.has(c.id)) this.readForPreview(c.id, pick.unknown)
+      return false
+    }
+    this.previewWanted.delete(c.id)
+    /* '': worked out, nothing to show (every frame hidden or a standalone shape) */
+    const next = pick.frameId ?? ''
+    if (next === c.previewFrameId) return false
+    c.previewFrameId = next
+    return true
+  }
+
+  /** Read the frames a preview needs; the read works the preview out again and saves it. */
+  private readForPreview(canvasId: string, frames: readonly Frame[]) {
+    this.loadPages(
+      canvasId,
+      [],
+      frames.map((frame) => frame.id),
+    ).catch((error: unknown) => console.error('[store] could not read frames for a preview', canvasId, error))
+  }
+
+  /** "Set as thumbnail": the frame the canvas is previewed by from now on, or
+   *  null for the default (the first frame). The canvas must hold the frame. */
+  setThumbnail(canvasId: string, frameId: string | null): Canvas | undefined {
+    const c = this.canvases.get(canvasId)
+    if (!c) return undefined
+    if (frameId !== null && this.frameIndex.get(frameId) !== canvasId) return undefined
+    requireBoundary('store.setThumbnail')
+    this.remember(c, ['thumbnailFrameId'])
+    if (frameId) c.thumbnailFrameId = frameId
+    else delete c.thumbnailFrameId
+    /* the dashboards show the new pick (or the default) at once, read if need be */
+    this.previewWanted.add(canvasId)
+    this.saveCanvasLater(c)
+    return c
   }
 
   /** Canvases visible to a user: their own, ones they were invited to, and
@@ -918,6 +981,7 @@ class Store {
       ...(source.guides?.length ? { guides: source.guides.map((guide) => ({ ...guide })) } : {}),
       ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
       ...(options.workspaceId && options.folderId ? { folderId: options.folderId } : {}),
+      ...copiedPreview(source, frameIds),
       ...(guidelines?.length ? { guidelines } : {}),
       /* same ids: the markers in the copied frames keep pointing at them */
       ...(source.components?.length
@@ -1910,3 +1974,13 @@ class Store {
 }
 
 export const store = new Store()
+
+/** A copy is previewed by the copy of the frame its source was. */
+function copiedPreview(source: Canvas, frameIds: ReadonlyMap<string, string>): Partial<Canvas> {
+  const thumbnail = source.thumbnailFrameId && frameIds.get(source.thumbnailFrameId)
+  const preview = source.previewFrameId ? frameIds.get(source.previewFrameId) : source.previewFrameId
+  return {
+    ...(thumbnail ? { thumbnailFrameId: thumbnail } : {}),
+    ...(preview !== undefined ? { previewFrameId: preview } : {}),
+  }
+}

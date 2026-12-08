@@ -92,6 +92,15 @@ export const canvases = pgTable('canvases', {
   /** the folder of its workspace it is filed in (folders below); null = the
    *  workspace's top level */
   folderId: text('folder_id'),
+  /** the frame a person or agent picked as the canvas's thumbnail ("Set as
+   *  thumbnail"); null = none picked */
+  thumbnailFrameId: text('thumbnail_frame_id'),
+  /** the frame dashboards preview: the picked thumbnail, else the first frame
+   *  of the first page in reading order (server/store.ts `refreshPreview`); kept
+   *  here so a canvas lists its preview without its frames' HTML. '' = worked
+   *  out, nothing to show; null = not worked out yet (the most recently edited
+   *  frame stands in) */
+  previewFrameId: text('preview_frame_id'),
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 })

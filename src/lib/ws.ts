@@ -382,6 +382,9 @@ function handle(msg: ServerMessage) {
     case 'canvas:renamed':
       s.renameCanvasLocal(msg.name)
       break
+    case 'canvas:thumbnail':
+      s.setThumbnailLocal(msg.frameId)
+      break
     case 'canvas:sharing-closed':
       s.closeSharingLocal()
       break

@@ -3447,6 +3447,23 @@ const dropCanvas = atomic(function dropCanvas(canvasId: string): boolean {
   return true
 })
 
+/** "Set as thumbnail": the frame the canvas is previewed by on dashboards, or
+ *  null to go back to the default (its first frame). Undefined when the canvas
+ *  or the frame on it is gone. */
+export function setCanvasThumbnail(canvasId: string, frameId: string | null, actor: Actor) {
+  const canvas = store.setThumbnail(canvasId, frameId)
+  if (!canvas) return undefined
+  broadcast(canvasId, { type: 'canvas:thumbnail', frameId, actor })
+  const frame = frameId ? store.getFrame(frameId) : undefined
+  logActivity(
+    canvasId,
+    actor,
+    frame ? `set “${frame.name}” as the canvas thumbnail` : 'reset the canvas thumbnail',
+    frame?.id,
+  )
+  return canvas
+}
+
 export function renameCanvas(canvasId: string, name: string, actor: Actor) {
   /* the same name changes nothing, so nobody is told it did */
   const current = store.getCanvas(canvasId)

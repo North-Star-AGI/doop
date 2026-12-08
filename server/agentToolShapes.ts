@@ -171,6 +171,9 @@ export const TOOL_SHAPES = {
     name: z.string().trim().min(1).max(MAX_PAGE_NAME).describe('The page name shown in the Pages panel'),
   },
   get_prototype: {},
+  set_canvas_thumbnail: {
+    frame_id: z.string().nullable().describe('The frame to show, or null for the default'),
+  },
   set_prototype_start: {
     pageId: pageId("Page ID from get_canvas; defaults to the start frame's page"),
     frame_id: z.string().nullable().describe("The start frame, or null to clear the page's start"),

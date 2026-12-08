@@ -2134,6 +2134,19 @@ app.put('/api/canvases/:id/workspace', async (req, res) => {
 /* File a canvas in a folder of its workspace, or (null) on its top level.
    Who sees it follows the folder, so it takes the canvas's owner or a workspace
    admin, and the right to add canvases where it goes. */
+/* "Set as thumbnail": the frame dashboards preview the canvas by; null resets
+   it to the default, the first frame (shared/canvasPreview.ts). */
+app.put('/api/canvases/:id/thumbnail', async (req, res) => {
+  const c = await requireCanvas(req, res, req.params.id, 'edit')
+  if (!c) return
+  const frameId: unknown = req.body?.frameId
+  if (frameId !== null && typeof frameId !== 'string')
+    return res.status(400).json({ error: 'frameId must be a frame id or null' })
+  const saved = actions.setCanvasThumbnail(c.id, frameId, userActor(req))
+  if (!saved) return res.status(404).json({ error: 'no such frame on this canvas' })
+  res.json({ thumbnailFrameId: saved.thumbnailFrameId ?? null })
+})
+
 app.put('/api/canvases/:id/folder', async (req, res) => {
   const c = await requireCanvas(req, res, req.params.id, 'edit')
   if (!c) return

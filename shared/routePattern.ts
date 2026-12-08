@@ -111,6 +111,7 @@ const ROUTES = [
   '/api/canvases/:id/sync-flow',
   '/api/canvases/:id/sync-keys',
   '/api/canvases/:id/sync-keys/:id',
+  '/api/canvases/:id/thumbnail',
   '/api/canvases/:id/token-themes',
   '/api/canvases/:id/tokens',
   '/api/canvases/:id/tokens/:id',

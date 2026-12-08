@@ -161,6 +161,13 @@ export interface Canvas {
   /** what the share link grants people who are not the owner or invited:
    *  'view', 'comment' or 'edit', or 'none' (private — the default; unset
    *  means 'none'). See shared/canvasRole.ts. */
+  /** the frame someone picked as the canvas's thumbnail ("Set as thumbnail");
+   *  unset = none picked, the default rule applies (shared/canvasPreview.ts) */
+  thumbnailFrameId?: string
+  /** the frame dashboards preview, worked out by the server whenever the
+   *  canvas is loaded and changes (shared/canvasPreview.ts); '' = worked out,
+   *  nothing to show; unset = not worked out yet */
+  previewFrameId?: string
   linkAccess?: LinkAccess
   /** the caller's own role, set on the copy a canvas GET or a room `init`
    *  hands one person; never stored */
@@ -743,6 +750,7 @@ export type ServerMessage =
   | { type: 'frame:deleted'; frameId: string; actor: Actor }
   | { type: 'frame:streaming'; frameId: string; active: boolean; actor: Actor }
   | { type: 'canvas:renamed'; name: string; actor: Actor }
+  | { type: 'canvas:thumbnail'; frameId: string | null; actor: Actor }
   /** the workspace's admins switched link sharing off: the canvas is private
    *  and out of the Community gallery (an owner's Share modal follows) */
   | { type: 'canvas:sharing-closed' }

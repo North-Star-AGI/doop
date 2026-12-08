@@ -2022,6 +2022,16 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
 
 ## 6. Build and Dependency Management
 
+- Canvas previews (`shared/canvasPreview.ts`, `store.refreshPreview` / `setThumbnail`): the frame dashboards, search
+  and pickers show for a canvas is stored on its row (`canvases.preview_frame_id`, migration 0072), worked out by
+  the server whenever a loaded canvas is saved: the thumbnail someone picked (`canvases.thumbnail_frame_id`)
+  while that frame is still there, else the first frame of the first page in reading order. Hidden frames and
+  standalone shapes never stand in, and demo frames only when there is nothing else. A canvas not saved since
+  shows its most recently edited frame. "Set as thumbnail" is in the frame menu
+  (`PUT /api/canvases/:id/thumbnail`, edit role, `canvas:thumbnail` to the room) and agents have
+  `set_canvas_thumbnail` (MCP and the resident); `get_canvas` reports `thumbnailFrameId`. A copy is previewed by
+  the copy of its source's frame. Tests: `canvasPreview.test.ts`, `canvasThumbnail.server.test.ts`,
+  `canvasThumbnailMcp.test.ts`.
 - Folders, user groups and approvers (`.context/specs/folders-and-groups.md`, `shared/folders.ts`,
   `server/folders.ts`, `server/folderRoutes.ts`, `src/components/FolderModals.tsx`,
   `src/components/WorkspaceGroups.tsx`): a workspace's canvases are filed in folders (`canvases.folder_id`,

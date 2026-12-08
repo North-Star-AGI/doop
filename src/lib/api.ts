@@ -651,6 +651,11 @@ export const api = {
     req(`/api/canvases/${id}/folder`, { method: 'PUT', body: JSON.stringify({ folderId }) }),
   duplicateCanvas: (id: string) => req<ClientCanvas>(`/api/canvases/${id}/duplicate`, { method: 'POST' }),
   claimCanvas: (id: string) => req(`/api/canvases/${id}/claim`, { method: 'POST' }),
+  setCanvasThumbnail: (id: string, frameId: string | null) =>
+    req<{ thumbnailFrameId: string | null }>(`/api/canvases/${id}/thumbnail`, {
+      method: 'PUT',
+      body: JSON.stringify({ frameId }),
+    }),
   renameCanvas: (id: string, name: string) =>
     req('/api/canvases/' + id, { method: 'PATCH', body: JSON.stringify({ name, actor: actor() }) }),
   /* owner-only: what the share link grants people who aren't invited */
