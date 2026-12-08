@@ -275,7 +275,7 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
     `paper-cache.json` beside the credentials): a file named by id or link needs no lookup, a file's name,
     artboards and tokens are remembered, tokens the canvas already has are not asked for, and an artboard imported
     by name from a file read before is the one `get_jsx` call. The artboard list is asked for again when a name
-    is not in it, when everything is imported and under `--refresh`; tokens when the hash Paper sends with
+    is not in it, when everything is imported and under `--refresh`; `--list` prints the file's artboards (id, name, size, place on Paper's canvas) and imports nothing, since artboards share names and an id picks one; tokens when the hash Paper sends with
     every answer has moved. When Paper stops answering part way, what was read is still imported, the rest is
     said, and the exit code is 1. `jsxToHtml` writes the HTML React DOM would render for the JSX
     without running it (literal attributes and `style` objects only; a variable, call, component or spread is a

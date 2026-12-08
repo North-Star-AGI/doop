@@ -16,6 +16,9 @@ export interface PaperArtboard {
   name: string
   width?: number
   height?: number
+  /** where it sits on Paper's canvas, which tells artboards of one name apart */
+  x?: number
+  y?: number
 }
 
 export interface PaperToken {

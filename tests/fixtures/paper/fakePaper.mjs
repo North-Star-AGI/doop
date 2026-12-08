@@ -14,7 +14,15 @@ const artboards = readdirSync(here)
   .map((file, index) => {
     const jsx = readFileSync(join(here, file), 'utf8').replaceAll('__PICTURE__', process.env.PAPER_PICTURE ?? '')
     const [, width, height] = /width: (\d+), height: (\d+)/.exec(jsx) ?? []
-    return { id: `${index + 1}-0`, name: file.replace('.jsx', ''), width: Number(width), height: Number(height), jsx }
+    return {
+      id: `${index + 1}-0`,
+      name: file.replace('.jsx', ''),
+      width: Number(width),
+      height: Number(height),
+      worldX: index * 2000,
+      worldY: 0,
+      jsx,
+    }
   })
 
 const FILE = { id: 'FILE1', name: 'Fixture' }
@@ -38,7 +46,7 @@ const TOOLS = {
       fileName: FILE.name,
       pageName: 'Page 1',
       nodeCount: 120,
-      artboards: artboards.map(({ id, name, width, height }) => ({ id, name, width, height })),
+      artboards: artboards.map(({ jsx: _jsx, ...artboard }) => artboard),
     }),
   ),
   get_jsx: needsFile(({ nodeId }) => {

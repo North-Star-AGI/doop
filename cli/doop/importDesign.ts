@@ -27,6 +27,7 @@ import { slugOf } from './project.ts'
 
 const USAGE = [
   'doop import paper [artboard name or id…] --file <name, id or link> [--refresh] [--page <page>] [-o <dir>]',
+  "doop import paper --list --file <name, id or link>   the file's artboards with their ids, and imports nothing",
   "doop import paper-login | paper-logout   sign in to Paper's remote server (no desktop app needed)",
   'doop import jsx <file.jsx>… [--name "Hero"] [--width 1440] [--height 900] [--page <page>] [-o <dir>]',
   '  -o <dir> writes the converted HTML there and creates no frame',
@@ -66,6 +67,11 @@ function px(value: unknown): number | undefined {
   if (typeof value === 'number' && value > 0) return value
   const found = typeof value === 'string' ? /^(\d+(?:\.\d+)?)(?:px)?$/.exec(value.trim()) : null
   return found ? Number(found[1]) : undefined
+}
+
+/** A place on Paper's canvas, which may be zero or left of it. */
+function coordinate(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : undefined
 }
 
 /** The size a design gives its own root element, which is its artboard. */
@@ -147,7 +153,14 @@ function artboardsIn(info: unknown): PaperArtboard[] {
       if (typeof id !== 'string') return []
       const size = (entry?.size ?? entry?.styles ?? entry) as Record<string, unknown>
       return [
-        { id, name: typeof entry?.name === 'string' ? entry.name : id, width: px(size.width), height: px(size.height) },
+        {
+          id,
+          name: typeof entry?.name === 'string' ? entry.name : id,
+          width: px(size.width),
+          height: px(size.height),
+          x: coordinate(entry?.worldX ?? entry?.x),
+          y: coordinate(entry?.worldY ?? entry?.y),
+        },
       ]
     })
   }
@@ -289,6 +302,28 @@ async function listArtboards(
   }
   if (fileId) cache[fileId] = { ...cache[fileId], name: info.fileName ?? cache[fileId]?.name, artboards }
   return { fileId, artboards }
+}
+
+/** `--list`: the file's artboards, from memory when it has them, so that one of several of a
+ *  name can be imported by its id. */
+async function paperArtboards(context: Context, peer: Peer, cache: PaperCache): Promise<PaperArtboard[]> {
+  const ref = (context.flags.file ?? context.env.PAPER_FILE)?.trim()
+  const fileId = ref ? (knownFileId(cache, ref) ?? (await findFileId(peer, cache, ref))) : undefined
+  const remembered =
+    fileId && !context.flags.refresh && !context.env.PAPER_REFRESH ? cache[fileId]?.artboards : undefined
+  return remembered ?? (await listArtboards(context, peer, cache, fileId)).artboards
+}
+
+function artboardTable(artboards: PaperArtboard[]): string {
+  const wide = Math.max(2, ...artboards.map((artboard) => artboard.id.length))
+  const named = Math.max(4, ...artboards.map((artboard) => artboard.name.length))
+  return artboards
+    .map((artboard) => {
+      const size = artboard.width && artboard.height ? `${artboard.width}×${artboard.height}` : ''
+      const place = artboard.x === undefined || artboard.y === undefined ? '' : `at ${artboard.x}, ${artboard.y}`
+      return `${artboard.id.padEnd(wide)}  ${artboard.name.padEnd(named)}  ${size.padEnd(11)}  ${place}`.trimEnd()
+    })
+    .join('\n')
 }
 
 interface PaperRead {
@@ -512,6 +547,10 @@ export async function importDesign(context: Context): Promise<Outcome> {
     try {
       const cache = readPaperCache(context.env)
       try {
+        if (context.flags.list) {
+          const artboards = await paperArtboards(context, peer, cache)
+          return { text: artboardTable(artboards), data: { artboards } }
+        }
         const read = await paperDesigns(context, peer, cache, rest)
         short = read.designs.length < read.asked
         /* tokens first: the frames name them. Those the canvas has are not asked of Paper again */

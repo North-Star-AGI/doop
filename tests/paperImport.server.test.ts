@@ -250,6 +250,13 @@ describe.skipIf(!findBrowserPath())('importing from Paper', () => {
         code: 5,
       })
       expect(calls()).toEqual(['get_basic_info'])
+      /* the list comes from memory, and an id from it imports that artboard */
+      const listed = await doop(['import', 'paper', '--list', '--file', 'fixture'], env)
+      expect(listed).toMatch(/^1-0\s+card\s+640×400\s+at 0, 0$/m)
+      expect(listed).toMatch(/^3-0\s+pricing\s+390×844\s+at 4000, 0$/m)
+      await doop(['import', 'paper', '3-0', '--file', 'fixture', '-o', 'by-id'], env)
+      expect(calls()).toEqual(['get_jsx'])
+      expect(readdirSync(join(work, 'by-id'))).toEqual(['pricing.html'])
       /* asked to, it lists the artboards again */
       await doop(['import', 'paper', 'pricing', '--file', 'fixture', '--refresh', '-o', 'fourth'], env)
       expect(calls()).toEqual(['get_basic_info', 'get_jsx'])
