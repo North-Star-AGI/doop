@@ -774,12 +774,15 @@ class Store {
   /** Work the preview frame out again (shared/canvasPreview.ts). Telling a
    *  standalone shape from a frame takes its HTML: when a frame it needs is not
    *  in memory the preview stays as it is, unless the thumbnail just changed
-   *  (`previewWanted`), when those frames are read and it is worked out then.
+   *  (`previewWanted`) or the stored one no longer stands (its frame hidden or gone),
+   *  when those frames are read and it is worked out then.
    *  Derived state, so it is set outside the undo record; true if it moved. */
   private refreshPreview(c: Canvas): boolean {
     const pick = pickPreviewFrame(c, (frame) => (htmlLoaded(frame) ? isCanvasElementHtml(frame.html) : undefined))
     if ('unknown' in pick) {
-      if (this.previewWanted.has(c.id)) this.readForPreview(c.id, pick.unknown)
+      const stored = c.previewFrameId ? c.frames.find((frame) => frame.id === c.previewFrameId) : undefined
+      const stale = !!c.previewFrameId && (!stored || !!stored.hidden)
+      if (stale || this.previewWanted.has(c.id)) this.readForPreview(c.id, pick.unknown)
       return false
     }
     this.previewWanted.delete(c.id)

@@ -29,7 +29,10 @@ async function setThumbnail(frame: Frame, picked: boolean) {
   try {
     await api.setCanvasThumbnail(frame.canvasId, next)
   } catch (err) {
-    if ((useStore.getState().canvas?.thumbnailFrameId ?? null) === next) useStore.getState().setThumbnailLocal(before)
+    /* only on the canvas it was changed on: another one opened meanwhile keeps its own */
+    const current = useStore.getState()
+    if (current.canvas?.id === frame.canvasId && (current.canvas.thumbnailFrameId ?? null) === next)
+      current.setThumbnailLocal(before)
     s.pushNotice(errorMessage(err, translate('stage.thumbnailFailed')))
   }
 }

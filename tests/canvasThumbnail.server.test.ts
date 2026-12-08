@@ -83,3 +83,32 @@ it('keeps the picked thumbnail and the preview across a restart, and follows it 
   expect(copy.thumbnailFrameId).toBe(copiedSecond.id)
   expect((await listed(owner, copy.id))?.previewFrameId).toBe(copiedSecond.id)
 }, 60_000)
+
+it('moves the preview on when its frame is hidden while the next page is not in memory', async () => {
+  const canvas: Canvas = await (await owner.post('/api/canvases', { name: 'Two pages' })).json()
+  const first = canvas.pages![0]!
+  const pages = await owner.req(`/api/canvases/${canvas.id}/pages`, {
+    method: 'PUT',
+    body: JSON.stringify({ pages: [first, { id: 'later', name: 'Later' }], expectedPages: canvas.pages }),
+  })
+  expect(pages.status).toBe(200)
+  const cover: Frame = await (await owner.post(`/api/canvases/${canvas.id}/frames`, { name: 'Cover' })).json()
+  const next: Frame = await (
+    await owner.post(`/api/canvases/${canvas.id}/frames`, { name: 'Next', pageId: 'later' })
+  ).json()
+  expect(next.pageId).toBe('later')
+  expect((await listed(owner, canvas.id))?.previewFrameId).toBe(cover.id)
+  await server.settleWrites()
+
+  const dataDir = server.dataDir
+  await server.stop({ keepData: true })
+  server = await startServer({}, dataDir)
+  owner = new Client(server)
+  expect(
+    (await owner.post('/api/auth/sign-in/email', { email: 'thumb@test.dev', password: 'password12345' })).status,
+  ).toBe(200)
+
+  /* hiding the cover reads its own page only: the next page's frame is read for the preview */
+  expect((await owner.patch(`/api/frames/${cover.id}`, { hidden: true })).status).toBe(200)
+  await expect.poll(async () => (await listed(owner, canvas.id))?.previewFrameId, { timeout: 10_000 }).toBe(next.id)
+}, 60_000)
